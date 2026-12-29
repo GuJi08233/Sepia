@@ -2228,9 +2228,12 @@ impl Store {
         &self,
         provider_id: i64,
     ) -> Result<(bool, Option<String>, String), String> {
-        let row = sqlx::query(
-            "SELECT enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?",
-        )
+        // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
+        let row = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
+            "SELECT CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?"
+        } else {
+            "SELECT enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?"
+        })
         .bind(provider_id)
         .fetch_optional(&self.pool)
         .await

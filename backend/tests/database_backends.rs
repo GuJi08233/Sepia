@@ -302,6 +302,37 @@ fn report(outcome: Result<(), tokio::task::JoinError>) {
 // The contract
 // ---------------------------------------------------------------------------
 
+async fn assert_model_sync_toggle(state: AppState, session: &str, provider_id: i64) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let router = sepia_gateway::server::app(state);
+    let cookie = format!("sepia_session={session}");
+    for enabled in [true, false] {
+        let update = Request::put(format!("/api/v1/providers/{provider_id}/model-sync"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"enabled": enabled}).to_string()))
+            .unwrap();
+        let saved = router.clone().oneshot(update).await.unwrap();
+        assert_eq!(saved.status(), 200);
+
+        let list = Request::get("/api/v1/providers")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(list).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "enabled={enabled}: {body:?}");
+        let providers: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(providers[0]["id"], provider_id);
+        assert_eq!(providers[0]["auto_sync_models"], enabled);
+    }
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -640,6 +671,7 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
+    assert_model_sync_toggle(state, &session, provider.id).await;
 
     // Quota boundary: two concurrent reservations against one exact limit ---
     let boundary = store
