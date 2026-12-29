@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, type ApiSharedTheme } from './api'
 import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
-import { KEY_PANEL_PATH, clearStoredKey, keyPanelRequest, readStoredKey, storeKey, type KeyPanelData } from './key-login'
+import { KEY_PANEL_PATH, clearStoredKey, handleKeyRestoreError, keyPanelRequest, readStoredKey, storeKey, type KeyPanelData, type KeyRestoreNotice } from './key-login'
 import { defaultSettings, pickInterfacePreferences, readBrowserSettings, showingSharedTheme, type SharedTheme } from './settings'
 import type { SiteRole } from './site'
 import { applyTheme } from './theme'
@@ -39,6 +39,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [error, setError] = useState('')
   const [session, setSession] = useState<ConsoleSession | null>(null)
   const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
+  const [keyRestoreNotice, setKeyRestoreNotice] = useState<KeyRestoreNotice | null>(null)
   const [data, setData] = useState<WorkspaceData>(() => ({
     providers: [],
     routes: [],
@@ -114,6 +115,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
     const current = ++sequence.current
     setError('')
+    setKeyRestoreNotice(null)
     try {
       const [sessionInfo, gatewayStatus] = await Promise.all([
         api<ConsoleSession>('/api/v1/auth/session').catch((cause) => {
@@ -151,7 +153,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         })
         // A key this tab signed in with outlives a reload: its panel is what
         // the tab shows.
-        const key = readStoredKey()
+        const key = result.initialized ? readStoredKey() : ''
         if (key) {
           try {
             const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
@@ -163,10 +165,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
             return result
           } catch (cause) {
             if (current !== sequence.current) return result
-            // A key that no longer signs in is forgotten. Any other failure
-            // (a blocked address, an unreachable gateway) keeps it for the
-            // next check.
-            if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) clearStoredKey()
+            setKeyRestoreNotice(handleKeyRestoreError(cause))
           }
         }
         setKeySession(null)
@@ -202,6 +201,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     // A new session never inherits answers cached for another one.
     void readCache.clear()
     setSession(await api<ConsoleSession>('/api/v1/auth/session'))
+    setKeyRestoreNotice(null)
     setInitialization(true)
     await refresh()
   }, [refresh])
@@ -213,12 +213,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     })
     void readCache.clear()
     setSession(await api<ConsoleSession>('/api/v1/auth/session'))
+    setKeyRestoreNotice(null)
     setInitialization(true)
     await refresh()
   }, [refresh])
   const logout = useCallback(async () => {
     await api('/api/v1/auth/logout', { method: 'POST' })
     ++sequence.current
+    setKeyRestoreNotice(null)
     setSession(null)
     setStatus('login')
     // Cached answers belong to the session that read them.
@@ -234,6 +236,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     ++sequence.current
     ++keySessionEpoch.current
     storeKey(key)
+    setKeyRestoreNotice(null)
     setSession(null)
     setInitialization(true)
     setKeySession(panel)
@@ -350,6 +353,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     error,
     session,
     keySession,
+    keyRestoreNotice,
     ...data,
     providersRevision,
     setSettings,
@@ -373,6 +377,7 @@ export interface GatewayWorkspace extends WorkspaceData {
   session: ConsoleSession | null
   /** The panel of the client key this tab signed in with; null in a console session and when signed out. */
   keySession: KeyPanelData | null
+  keyRestoreNotice: KeyRestoreNotice | null
   providersRevision: number
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>

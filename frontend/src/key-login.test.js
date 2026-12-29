@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { keyExpiry, keyPanelRequest, limitProgress, readStoredKey, storeKey, clearStoredKey } from './key-login.ts'
+import { ApiError } from './api.ts'
+import { keyExpiry, keyPanelRequest, limitProgress, readStoredKey, storeKey, clearStoredKey, handleKeyRestoreError } from './key-login.ts'
 
 const DAY = 86_400_000
 
@@ -16,6 +17,7 @@ function fakeStorage() {
 test('a tab keeps the key it signed in with until the tab closes', () => {
   assert.equal(readStoredKey(undefined), '')
   const storage = fakeStorage()
+  assert.equal(readStoredKey(storage), '')
   storeKey('sk-tab-key', storage)
   assert.equal(readStoredKey(storage), 'sk-tab-key')
   clearStoredKey(storage)
@@ -25,6 +27,33 @@ test('a tab keeps the key it signed in with until the tab closes', () => {
   assert.equal(readStoredKey(broken), '')
   assert.doesNotThrow(() => storeKey('sk-key', broken))
   assert.doesNotThrow(() => clearStoredKey(broken))
+})
+
+test('a rejected key is forgotten instead of offering to retry it', () => {
+  for (const status of [401, 403]) {
+    const storage = fakeStorage()
+    storeKey('sk-tab-key', storage)
+    assert.equal(handleKeyRestoreError(new ApiError('rejected', status), storage), null)
+    assert.equal(readStoredKey(storage), '')
+  }
+})
+
+test('a rate-limited restore keeps the key and names the limit even without a gateway code', () => {
+  for (const code of ['key_login_blocked', undefined]) {
+    const storage = fakeStorage()
+    storeKey('sk-tab-key', storage)
+    assert.equal(handleKeyRestoreError(new ApiError('blocked', 429, code), storage), 'keyLoginBlocked')
+    assert.equal(readStoredKey(storage), 'sk-tab-key')
+  }
+})
+
+test('a failed panel read keeps the key for retry and never displays the exception', () => {
+  for (const cause of [new ApiError('private gateway detail', 500), new TypeError('network detail')]) {
+    const storage = fakeStorage()
+    storeKey('sk-tab-key', storage)
+    assert.equal(handleKeyRestoreError(cause, storage), 'keyPanelRestoreFailed')
+    assert.equal(readStoredKey(storage), 'sk-tab-key')
+  }
 })
 
 test('the key panel request carries the key as its credential', () => {

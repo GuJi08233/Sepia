@@ -1149,6 +1149,8 @@ export const translations = {
   keyPanelRefresh: ['Refresh', '刷新', '更新'],
   keyPanelSignOut: ['Sign out', '退出登录', 'サインアウト'],
   keyPanelLoadError: ['The usage could not be read. Try again.', '无法读取用量，请重试。', '使用量を読み取れませんでした。もう一度お試しください。'],
+  keyPanelRestoreFailed: ['Could not restore the panel for your saved key. Try again or sign in with your account.', '暂时无法恢复已保存的密钥面板。请重试或使用账户登录。', '保存したキーのパネルを復元できませんでした。再試行するか、アカウントでサインインしてください。'],
+  keyPanelRestoreRetry: ['Retry with saved key', '使用已保存的密钥重试', '保存したキーで再試行'],
   keyPanelNote: ['Shows the usage of this key since it was created.', '显示这把密钥自创建以来的用量。', 'このキー作成以来の使用量を表示しています。'],
   keyPanelRetentionNote: ['Shows the usage of this key over the last {days} days of retained request history; the token quota is not limited to that window.', '显示这把密钥最近 {days} 天内保留的请求记录用量；令牌总额度不受该时间范围限制。', '保持されている直近 {days} 日間のリクエスト履歴について、このキーの使用量を表示しています。トークン上限はこの期間に限定されません。'],
   gatewayLoginHint: ['Sign in with your console account to manage this gateway.', '使用控制台账号登录以管理此网关。', 'コンソールアカウントでサインインしてこのゲートウェイを管理します。'],

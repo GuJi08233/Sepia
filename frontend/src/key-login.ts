@@ -1,3 +1,5 @@
+import { ApiError } from './api.ts'
+
 /** The key-login panel of one client key (`GET /api/v1/auth/key`): that key's own limits, its all-time usage and the quota counters its limits are checked against. */
 export type KeyPanelData = {
   key: {
@@ -57,6 +59,20 @@ export function clearStoredKey(storage: KeyStorage | undefined = sessionStore())
   try {
     storage?.removeItem(STORAGE_KEY)
   } catch {}
+}
+
+export type KeyRestoreNotice = 'keyLoginBlocked' | 'keyPanelRestoreFailed'
+
+/** Only a rejected key is forgotten. Other failures offer a retry without exposing the response. */
+export function handleKeyRestoreError(cause: unknown, storage?: KeyStorage): KeyRestoreNotice | null {
+  if (cause instanceof ApiError) {
+    if (cause.status === 401 || cause.status === 403) {
+      clearStoredKey(storage)
+      return null
+    }
+    if (cause.status === 429) return 'keyLoginBlocked'
+  }
+  return 'keyPanelRestoreFailed'
 }
 
 /** The request that reads the panel of `key`: the key itself is the credential, as in an inference call. */

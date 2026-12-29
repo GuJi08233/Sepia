@@ -179,7 +179,7 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
 type LoginMode = 'account' | 'key'
 
 function LoginScreen({ headingRef }: { headingRef: React.RefObject<HTMLHeadingElement> }) {
-  const { login, loginWithPasskey, signInWithKey } = useWorkspace()
+  const { login, loginWithPasskey, signInWithKey, keyRestoreNotice, checkGateway } = useWorkspace()
   const t = useTranslation()
   const [mode, setMode] = useState<LoginMode>('account')
   const [username, setUsername] = useState('')
@@ -190,10 +190,22 @@ function LoginScreen({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
   const [busy, setBusy] = useState(false)
   const [passkeyBusy, setPasskeyBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const retryInFlight = useRef(false)
 
   const switchMode = (next: LoginMode) => {
     setMode(next)
     setMessage('')
+  }
+  const retryKey = async () => {
+    if (retryInFlight.current) return
+    retryInFlight.current = true
+    setBusy(true)
+    setMessage('')
+    try { await checkGateway() } catch { /* The connection screen handles gateway errors. */ }
+    finally {
+      retryInFlight.current = false
+      setBusy(false)
+    }
   }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -225,6 +237,10 @@ function LoginScreen({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
     <span className="gateway-login-icon">{byKey ? <KeyRound size={23} /> : <LockKeyhole size={23} />}</span>
     <h1 ref={headingRef} tabIndex={-1}>{t('gatewayLoginTitle')}</h1>
     <p className="gateway-login-description">{t(byKey ? 'gatewayKeyHint' : 'gatewayLoginHint')}</p>
+    {keyRestoreNotice && <>
+      <p className="gateway-setup-error" role="alert">{t(keyRestoreNotice)}</p>
+      <button type="button" className="button secondary gateway-setup-submit" onClick={() => void retryKey()} disabled={busy || passkeyBusy}><RefreshCw size={17} />{t('keyPanelRestoreRetry')}</button>
+    </>}
     <div className="segmented gateway-login-mode" role="group" aria-label={t('gatewayLoginTitle')}>
       <button type="button" className={byKey ? '' : 'active'} aria-pressed={!byKey} onClick={() => switchMode('account')} disabled={busy}>{t('gatewayLoginModeUser')}</button>
       <button type="button" className={byKey ? 'active' : ''} aria-pressed={byKey} onClick={() => switchMode('key')} disabled={busy}>{t('gatewayLoginModeKey')}</button>
