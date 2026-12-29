@@ -153,6 +153,21 @@ impl ProxyRefreshJobs {
         self.0.lock().unwrap().get(&subscription_id).cloned()
     }
 
+    /// A subscription ID may have been reused while the deletion was in flight.
+    pub(crate) fn remove_finished(
+        &self,
+        pool_id: i64,
+        subscription_id: i64,
+        expected: &Arc<ProxyRefreshJob>,
+    ) {
+        let mut jobs = self.0.lock().unwrap();
+        if jobs.get(&subscription_id).is_some_and(|job| {
+            job.pool_id == pool_id && Arc::ptr_eq(job, expected) && !job.is_running()
+        }) {
+            jobs.remove(&subscription_id);
+        }
+    }
+
     fn insert(&self, job: Arc<ProxyRefreshJob>) -> Arc<ProxyRefreshJob> {
         self.0
             .lock()
@@ -271,5 +286,52 @@ mod tests {
             Some("subscription fetch failed: connection failed")
         );
         assert!(jobs.get(7).unwrap().snapshot().result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_each_finished_outcome_and_can_be_repeated() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("cleanup.db"))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+        let subscription = store
+            .create_proxy_subscription(pool.id, "https://example.com/feed", "auto", 3600, true)
+            .await
+            .unwrap();
+        let id = subscription.id;
+        let jobs = ProxyRefreshJobs::default();
+        for (phase, outcome) in [
+            ("done", Ok(subscription)),
+            ("failed", Err("fetch failed".into())),
+            ("cancelled", Err(CANCELLED.into())),
+        ] {
+            let job = jobs.insert(ProxyRefreshJob::new(id, pool.id));
+            job.end(phase, outcome);
+            jobs.remove_finished(pool.id, id, &job);
+            assert!(jobs.get(id).is_none(), "{phase}");
+            jobs.remove_finished(pool.id, id, &job);
+            assert!(jobs.get(id).is_none());
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_running_unrelated_and_replacement_jobs() {
+        let jobs = ProxyRefreshJobs::default();
+        let job = jobs.insert(fresh_job());
+        // end() sets the phase just before publishing the outcome.
+        job.progress.lock().unwrap().phase = "failed";
+        jobs.remove_finished(3, 7, &job);
+        assert!(Arc::ptr_eq(&jobs.get(7).unwrap(), &job));
+
+        job.end("failed", Err("fetch failed".into()));
+        jobs.remove_finished(4, 7, &job);
+        jobs.remove_finished(3, 8, &job);
+        assert!(Arc::ptr_eq(&jobs.get(7).unwrap(), &job));
+
+        let replacement = jobs.insert(fresh_job());
+        replacement.end("failed", Err("fetch failed".into()));
+        jobs.remove_finished(3, 7, &job);
+        assert!(Arc::ptr_eq(&jobs.get(7).unwrap(), &replacement));
     }
 }

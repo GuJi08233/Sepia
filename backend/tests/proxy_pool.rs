@@ -1213,6 +1213,17 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         "wire never exposes the feed token"
     );
 
+    // Keep a second subscription's finished job as a control.
+    let other_pool = store.create_proxy_pool("other", 3, 60).await.unwrap().id;
+    let other_url = format!("http://{feed}/other");
+    let other_id = store
+        .create_proxy_subscription(other_pool, &other_url, "auto", 3600, true)
+        .await
+        .unwrap()
+        .id;
+    let control = refresh_to_end(&client, &base, &cookie, other_pool, other_id).await;
+    assert_eq!(control["phase"], "done");
+
     // Manual refresh runs as a job; its result imports the node and reports
     // the counts.
     let refreshed = refresh_to_end(&client, &base, &cookie, pool_id, sub_id).await;
@@ -1245,15 +1256,19 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         .unwrap();
     assert_eq!(anonymous.status(), 401);
 
-    // Deleting the subscription removes its imported entries.
-    client
-        .delete(format!(
-            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}"
-        ))
+    // Deleting the subscription removes its imported entries and finished job.
+    let job = state.proxy_refresh_jobs.get(sub_id).unwrap();
+    assert!(!job.is_running());
+    assert_eq!(job.snapshot().phase, "done");
+    let path = format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}");
+    let deleted = client
+        .delete(&path)
         .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(store.proxy_subscriptions(pool_id).await.unwrap().is_empty());
     let entries: Value = client
         .get(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
         .header("cookie", &cookie)
@@ -1264,6 +1279,36 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         .await
         .unwrap();
     assert!(entries.as_array().unwrap().is_empty());
+    assert!(state.proxy_refresh_jobs.get(sub_id).is_none());
+    let status = client
+        .get(format!("{path}/refresh"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
+    assert!(status.json::<Value>().await.unwrap().is_null());
+
+    // The other job survives both the successful DELETE and a failed one
+    // for its own subscription when the row has already been removed.
+    let other_job = state.proxy_refresh_jobs.get(other_id).unwrap();
+    store
+        .delete_proxy_subscription(other_pool, other_id)
+        .await
+        .unwrap();
+    let missing = client
+        .delete(format!(
+            "{base}/api/v1/proxy-pools/{other_pool}/subscriptions/{other_id}"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 400);
+    assert!(Arc::ptr_eq(
+        &state.proxy_refresh_jobs.get(other_id).unwrap(),
+        &other_job
+    ));
 }
 
 /// POSTs the manual refresh and follows its job until it ends (the gateway
@@ -1291,7 +1336,7 @@ async fn refresh_to_end(
     follow_refresh(client, &path, cookie).await
 }
 
-/// Reads the subscription's newest refresh job until its phase is terminal
+/// Reads the subscription's newest refresh job until its outcome is published
 /// (at most 10 s) and returns that snapshot.
 async fn follow_refresh(client: &reqwest::Client, path: &str, cookie: &str) -> Value {
     for _ in 0..100 {
@@ -1304,10 +1349,7 @@ async fn follow_refresh(client: &reqwest::Client, path: &str, cookie: &str) -> V
             .json()
             .await
             .unwrap();
-        if !matches!(
-            snapshot["phase"].as_str(),
-            Some("downloading" | "parsing" | "merging")
-        ) {
+        if !snapshot["result"].is_null() || !snapshot["error"].is_null() {
             return snapshot;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

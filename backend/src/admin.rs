@@ -4948,12 +4948,20 @@ async fn delete_proxy_subscription(
     State(state): State<AppState>,
     Path((id, subscription_id)): Path<(i64, i64)>,
 ) -> Response {
+    let expected = state.proxy_refresh_jobs.get(subscription_id);
     match state
         .store
         .delete_proxy_subscription(id, subscription_id)
         .await
     {
-        Ok(()) => Json(json!({"id":subscription_id})).into_response(),
+        Ok(()) => {
+            if let Some(job) = expected {
+                state
+                    .proxy_refresh_jobs
+                    .remove_finished(id, subscription_id, &job);
+            }
+            Json(json!({"id":subscription_id})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4979,7 +4987,7 @@ async fn refresh_proxy_subscription(
     (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
 /// The subscription's newest refresh job of this process, running or
-/// finished; `null` when this process has not refreshed it.
+/// finished; `null` when this process has no job for the subscription.
 async fn proxy_subscription_refresh_job(
     State(state): State<AppState>,
     Path((_, subscription_id)): Path<(i64, i64)>,
