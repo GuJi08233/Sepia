@@ -1751,8 +1751,11 @@ fn definitions() -> Vec<McpTool> {
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;
                 let enabled = args.bool("enabled")?;
+                // The provider lookup also excludes providers pending deletion.
                 state.store.provider(id).await?;
-                state.store.set_provider_enabled(id, enabled).await?;
+                if !state.store.set_provider_enabled(id, enabled).await? {
+                    return Err("provider not found".into());
+                }
                 publish(&state, &["providers", "routes"]).await?;
                 Ok(json!({"id": id, "enabled": enabled}))
             }),
@@ -1768,12 +1771,9 @@ fn definitions() -> Vec<McpTool> {
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;
                 let enabled = args.bool("enabled")?;
-                state
-                    .store
-                    .route_by_id(id)
-                    .await?
-                    .ok_or("route not found")?;
-                state.store.set_route_enabled(id, enabled).await?;
+                if !state.store.set_route_enabled(id, enabled).await? {
+                    return Err("route not found".into());
+                }
                 publish(&state, &["routes"]).await?;
                 Ok(json!({"id": id, "enabled": enabled}))
             }),

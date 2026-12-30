@@ -333,6 +333,73 @@ async fn assert_model_sync_toggle(state: AppState, session: &str, provider_id: i
     }
 }
 
+async fn enabled_endpoints_contract(
+    state: &AppState,
+    session: &str,
+    provider_id: i64,
+    route_id: i64,
+    key_id: i64,
+) {
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tokio::sync::broadcast::error::TryRecvError;
+    use tower::ServiceExt;
+
+    let router = sepia_gateway::server::app(state.clone());
+    let set_enabled = |resource: &str, id: i64, enabled: bool| {
+        let request = Request::post(format!("/api/v1/{resource}/{id}/enabled"))
+            .header("cookie", format!("sepia_session={session}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"enabled": enabled}).to_string()))
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let resources = [
+        ("providers", provider_id, "provider not found"),
+        ("routes", route_id, "route not found"),
+        ("keys", key_id, "client key not found"),
+    ];
+    let store = &state.store;
+    let mut events = state.events.subscribe();
+    let snapshot = state.snapshots.get();
+    let version = store.config_version().await.unwrap();
+    for (resource, _, message) in resources {
+        for enabled in [true, false] {
+            let response = set_enabled(resource, 999999, enabled).await.unwrap();
+            assert_eq!(response.status(), 404, "{resource}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json!({"error": {"message": message}}),
+                "{resource}"
+            );
+            assert!(Arc::ptr_eq(&snapshot, &state.snapshots.get()), "{resource}");
+            assert_eq!(store.config_version().await.unwrap(), version, "{resource}");
+            assert!(
+                matches!(events.try_recv(), Err(TryRecvError::Empty)),
+                "{resource}"
+            );
+        }
+    }
+
+    // Same-value updates must still match the row, including on MySQL.
+    for enabled in [false, false, true, true] {
+        for (resource, id, _) in resources {
+            let response = set_enabled(resource, id, enabled).await.unwrap();
+            assert_eq!(response.status(), 200, "{resource} enabled={enabled}");
+        }
+        let provider = store.provider(provider_id).await.unwrap();
+        let route = store.route_by_id(route_id).await.unwrap().unwrap();
+        let keys = store.client_keys().await.unwrap();
+        let key = keys.iter().find(|key| key.id == key_id).unwrap();
+        assert_eq!(provider.enabled, enabled);
+        assert_eq!(route.enabled, enabled);
+        assert_eq!(key.enabled, enabled);
+    }
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -671,6 +738,7 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
+    enabled_endpoints_contract(&state, &session, provider.id, route.id, client.id).await;
     assert_model_sync_toggle(state, &session, provider.id).await;
 
     // Quota boundary: two concurrent reservations against one exact limit ---

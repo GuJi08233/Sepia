@@ -3986,7 +3986,8 @@ async fn provider_enabled(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     match state.store.set_provider_enabled(id, enabled).await {
-        Ok(()) => {
+        Ok(false) => error(StatusCode::NOT_FOUND, "provider not found"),
+        Ok(true) => {
             if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
@@ -4007,7 +4008,8 @@ async fn route_enabled(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     match state.store.set_route_enabled(id, enabled).await {
-        Ok(()) => {
+        Ok(false) => error(StatusCode::NOT_FOUND, "route not found"),
+        Ok(true) => {
             if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
                 return response;
             }
@@ -4048,7 +4050,8 @@ async fn client_key_enabled(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     match state.store.set_client_key_enabled(id, enabled).await {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "client key not found"),
+        Ok(true) => StatusCode::OK.into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
