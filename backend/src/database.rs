@@ -3,7 +3,7 @@ use std::{borrow::Cow, fmt, sync::LazyLock};
 use futures_util::TryStreamExt;
 use regex::Regex;
 use sqlx::Either;
-use sqlx::{Any, AnyPool, Executor};
+use sqlx::{Any, AnyPool, Connection, Executor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +117,33 @@ impl DatabasePool {
         }))))
     }
 
+    async fn acquire_read(&self) -> Result<ReadLease, sqlx::Error> {
+        Ok(ReadLease {
+            connection: self.pool.acquire().await?,
+            kind: self.kind,
+            discard: true,
+        })
+    }
+
+    /// Run all parts of one read on a single snapshot, without taking the
+    /// write lock. Only release owned results after a successful commit.
+    pub(crate) async fn read_snapshot<T>(
+        &self,
+        read: impl AsyncFnOnce(&mut DatabaseTransaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut lease = self.acquire_read().await.map_err(|e| e.to_string())?;
+        let mut tx = lease.begin().await.map_err(|e| e.to_string())?;
+        let result = read(&mut tx).await;
+        if result.is_ok() {
+            tx.commit().await
+        } else {
+            tx.rollback().await
+        }
+        .map_err(|e| e.to_string())?;
+        lease.discard = false;
+        result
+    }
+
     pub async fn begin(&self) -> Result<DatabaseTransaction<'_>, sqlx::Error> {
         let mut transaction = self.pool.begin().await?;
         if self.kind != DatabaseKind::Sqlite {
@@ -144,6 +171,44 @@ impl DatabasePool {
     }
 }
 
+// MySQL's SET applies to the *next* transaction on this connection. Keep
+// the connection out of the pool until setup and transaction end both
+// succeed, including when a future is cancelled between SET and BEGIN.
+struct ReadLease {
+    connection: sqlx::pool::PoolConnection<Any>,
+    kind: DatabaseKind,
+    discard: bool,
+}
+
+impl ReadLease {
+    async fn begin(&mut self) -> Result<DatabaseTransaction<'_>, sqlx::Error> {
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+        if self.kind == DatabaseKind::MySql {
+            self.connection.execute(ISOLATION).await?;
+        }
+        // SQLite's deferred BEGIN pins the WAL snapshot on the first read.
+        let mut transaction = self.connection.begin().await?;
+        if self.kind == DatabaseKind::Postgres
+            && let Err(error) = transaction.execute(ISOLATION).await
+        {
+            transaction.rollback().await?;
+            return Err(error);
+        }
+        Ok(DatabaseTransaction {
+            transaction,
+            kind: self.kind,
+        })
+    }
+}
+
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        if self.discard {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
 pub struct InstanceLock(tokio::task::JoinHandle<()>);
 
 impl Drop for InstanceLock {
@@ -167,6 +232,10 @@ impl fmt::Debug for DatabaseTransaction<'_> {
 }
 
 impl DatabaseTransaction<'_> {
+    pub(crate) fn kind(&self) -> DatabaseKind {
+        self.kind
+    }
+
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         self.transaction.commit().await
     }
@@ -598,6 +667,8 @@ impl<'c> Executor<'c> for &'c mut DatabaseTransaction<'_> {
                     Either::Right(row) => Either::Right(normalize_row(row, self.kind)?),
                 };
             }
+            #[cfg(test)]
+            read_tests::after_query().await;
         })
     }
 
@@ -664,6 +735,9 @@ impl<'c> Executor<'c> for &'c mut DatabaseTransaction<'_> {
         (&mut *self.transaction).describe(sql)
     }
 }
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

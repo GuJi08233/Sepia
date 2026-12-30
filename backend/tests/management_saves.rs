@@ -379,6 +379,188 @@ async fn provider_save_commits_addresses_and_all_key_changes_together() {
 }
 
 #[tokio::test]
+async fn missing_replacement_rolls_back_the_whole_save_without_publication() {
+    let gateway = Gateway::start().await;
+    let id = gateway.create_provider().await;
+    let first = gateway.store.provider_keys(id).await.unwrap()[0].id;
+    let second = gateway
+        .store
+        .add_provider_key(
+            id,
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+            None,
+            &gateway.state.keys,
+        )
+        .await
+        .unwrap();
+    let before = gateway.list("/api/v1/providers").await;
+    let snapshot = gateway.state.snapshots.get();
+    let mut events = gateway.state.events.subscribe();
+    let input = json!({
+        "name":"changed", "protocol":"openai", "endpoint":"https://changed.invalid",
+        "models":["changed"], "monitor":true, "secret":String::new(),
+        "key_replacements":[
+            {"key_id":first,"secret":uuid::Uuid::new_v4()},
+            {"key_id":second,"secret":uuid::Uuid::new_v4()}
+        ]
+    });
+    let path = format!("/api/v1/providers/{id}");
+    let mut observer = gateway.pool.acquire().await.unwrap();
+    let original: String = sqlx::query_scalar("SELECT ciphertext FROM provider_keys WHERE id = ?")
+        .bind(first)
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
+
+    for (trigger, status, code) in [
+        // SQLite serializes writers. Inject the same two outcomes a concurrent
+        // delete can cause, before the batch read or after the first replacement.
+        (
+            format!(
+                "BEFORE UPDATE OF ciphertext ON provider_keys WHEN OLD.id = {second} BEGIN SELECT RAISE(IGNORE); END"
+            ),
+            409,
+            "provider_key_conflict",
+        ),
+        (
+            format!(
+                "AFTER UPDATE ON provider_endpoints BEGIN DELETE FROM provider_keys WHERE id = {second}; END"
+            ),
+            409,
+            "provider_key_conflict",
+        ),
+        (
+            format!(
+                "BEFORE UPDATE OF ciphertext ON provider_keys WHEN OLD.id = {second} BEGIN SELECT RAISE(ABORT, 'rejected'); END"
+            ),
+            500,
+            "provider_save_failed",
+        ),
+        // Neither a lookalike message nor a different unique constraint
+        // during the provider update is a duplicate provider name.
+        (
+            "BEFORE UPDATE OF name ON providers BEGIN
+                SELECT RAISE(ABORT, 'UNIQUE constraint failed: providers.name');
+            END"
+            .into(),
+            500,
+            "provider_save_failed",
+        ),
+        (
+            "BEFORE UPDATE OF name ON providers BEGIN
+                INSERT INTO provider_models (provider_id, model)
+                SELECT provider_id, model FROM provider_models WHERE provider_id = OLD.id;
+            END"
+            .into(),
+            500,
+            "provider_save_failed",
+        ),
+    ] {
+        sqlx::query(&format!("CREATE TRIGGER interrupt_save {trigger}"))
+            .execute(&mut *observer)
+            .await
+            .unwrap();
+        let response = gateway
+            .request(Method::PUT, &path)
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            code
+        );
+        sqlx::query("DROP TRIGGER interrupt_save")
+            .execute(&mut *observer)
+            .await
+            .unwrap();
+        assert!(gateway.list("/api/v1/providers").await == before);
+        let unchanged: bool =
+            sqlx::query_scalar("SELECT ciphertext = ? FROM provider_keys WHERE id = ?")
+                .bind(&original)
+                .bind(first)
+                .fetch_one(&gateway.pool)
+                .await
+                .unwrap();
+        assert!(unchanged);
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot,
+            &gateway.state.snapshots.get()
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    gateway
+        .request(Method::PUT, &path)
+        .json(&input)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(gateway.store.provider(id).await.unwrap().name, "changed");
+    assert!(gateway.store.provider_monitor(id).await.unwrap().enabled);
+}
+
+#[tokio::test]
+async fn replacement_preflight_distinguishes_absent_targets_from_invalid_edits() {
+    let gateway = Gateway::start().await;
+    let id = gateway.create_provider().await;
+    sqlx::query("UPDATE providers SET name = 'original' WHERE id = ?")
+        .bind(id)
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let other = gateway.create_provider().await;
+    let own = gateway.store.provider_keys(id).await.unwrap()[0].id;
+    let foreign = gateway.store.provider_keys(other).await.unwrap()[0].id;
+    let path = format!("/api/v1/providers/{id}");
+    let before = gateway.list("/api/v1/providers").await;
+    let input = |target| {
+        json!({
+            "name":"changed", "protocol":"openai", "endpoint":"https://changed.invalid",
+            "models":["changed"], "secret":String::new(),
+            "key_replacements":[{"key_id":target,"secret":uuid::Uuid::new_v4()}]
+        })
+    };
+    for target in [foreign, i64::MAX] {
+        let response = gateway
+            .request(Method::PUT, &path)
+            .json(&input(target))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "provider_key_not_found"
+        );
+    }
+    let mut remove_key = input(own);
+    remove_key["removed_key_ids"] = json!([own]);
+    let mut remove_address = input(own);
+    remove_address["endpoints"] = json!([{"id":null, "endpoint":"https://new.invalid"}]);
+    let mut duplicate = input(own);
+    let change = &input(own)["key_replacements"][0];
+    duplicate["key_replacements"] = json!([change, change]);
+    for invalid in [remove_key, remove_address, duplicate] {
+        let response = gateway
+            .request(Method::PUT, &path)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    assert!(gateway.list("/api/v1/providers").await == before);
+}
+
+#[tokio::test]
 async fn client_key_save_rolls_back_metadata_policy_and_enabled_state() {
     let gateway = Gateway::start().await;
     let mut input = json!({

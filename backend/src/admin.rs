@@ -1,4 +1,4 @@
-use crate::store::{AdminSession, ProviderListDetails, UserRole};
+use crate::store::{AdminSession, ProviderListDetails, ProviderSaveError, UserRole};
 use crate::updates::ProviderUpdate;
 use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
@@ -1568,14 +1568,8 @@ async fn providers(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
 ) -> Response {
-    let providers = match state.store.providers().await {
-        Ok(providers) => providers,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    // The keys, mode, addresses, sync state and monitor of every provider
-    // come from one read per table instead of five reads per provider.
-    let details = match state.store.provider_list_details().await {
-        Ok(details) => details,
+    let (providers, details) = match state.store.provider_listing().await {
+        Ok(listing) => listing,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     let ProviderListDetails {
@@ -1587,9 +1581,8 @@ async fn providers(
     } = details;
     let mut output = Vec::with_capacity(providers.len());
     for provider in providers {
-        // A provider deleted between the two reads is no longer listed.
         let Some(mode) = modes.get(&provider.id) else {
-            continue;
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "provider mode missing");
         };
         let keys = keys.remove(&provider.id).unwrap_or_default();
         let endpoints = endpoints.remove(&provider.id).unwrap_or_default();
@@ -2649,7 +2642,7 @@ async fn update_provider(
         .collect();
     match state
         .store
-        .save_provider_configuration(
+        .save_provider_configuration_checked(
             ProviderUpdate {
                 id,
                 name: &input.name,
@@ -2681,7 +2674,26 @@ async fn update_provider(
             }
             StatusCode::OK.into_response()
         }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(ProviderSaveError::Validation(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(reason @ ProviderSaveError::ReplacementNotFound) => coded_error(
+            StatusCode::NOT_FOUND,
+            "provider_key_not_found",
+            reason.to_string(),
+        ),
+        Err(reason @ ProviderSaveError::ReplacementConflict) => coded_error(
+            StatusCode::CONFLICT,
+            "provider_key_conflict",
+            reason.to_string(),
+        ),
+        // Existing insert/scope-only saves report rejected writes as bad input.
+        Err(reason @ ProviderSaveError::KeyWrite) if input.key_replacements.is_empty() => {
+            error(StatusCode::BAD_REQUEST, reason.to_string())
+        }
+        Err(ProviderSaveError::KeyWrite | ProviderSaveError::Internal) => coded_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "provider_save_failed",
+            "provider save failed",
+        ),
     }
 }
 async fn update_route(

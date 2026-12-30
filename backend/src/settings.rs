@@ -801,8 +801,14 @@ impl Store {
         }))
     }
     pub async fn settings(&self) -> Result<std::collections::HashMap<String, Value>, String> {
+        Self::settings_on(&self.pool).await
+    }
+
+    pub(crate) async fn settings_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<std::collections::HashMap<String, Value>, String> {
         let rows = sqlx::query("SELECT key, value FROM workspace_settings")
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| e.to_string())?;
         rows.into_iter()

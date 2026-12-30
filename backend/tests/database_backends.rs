@@ -415,11 +415,185 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
     }
 }
 
+async fn wait_for_key_write(side: &sqlx::AnyPool, key_id: i64) {
+    let query = format!("SELECT id FROM provider_keys WHERE id = {key_id} FOR UPDATE SKIP LOCKED");
+    loop {
+        let mut probe = side.begin().await.unwrap();
+        let locked = sqlx::query(&query)
+            .fetch_optional(&mut *probe)
+            .await
+            .unwrap()
+            .is_none();
+        probe.rollback().await.unwrap();
+        if locked {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn concurrent_replacement_delete(
+    backend: &Backend,
+    state: &AppState,
+    session: &str,
+    provider: &sepia_gateway::Provider,
+) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let side = sqlx::AnyPool::connect(&backend.url()).await.unwrap();
+    let router = sepia_gateway::server::app(state.clone());
+    let (store, keys) = (&state.store, &state.keys);
+    let id = provider.id;
+    let first = store.provider_keys(id).await.unwrap()[0].id;
+    let before = store.upstream_key_by_id(id, first, keys).await.unwrap();
+    for after_batch in [false, true] {
+        let mut extra = Vec::new();
+        for _ in 0..2 {
+            extra.push(
+                store
+                    .add_provider_key(id, &uuid::Uuid::new_v4().to_string(), None, None, keys)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (marker, target) = (extra[0], extra[1]);
+        let input = json!({
+            "name": "interrupted", "protocol": provider.protocol, "models": provider.models,
+            "endpoint": "https://interrupted.invalid", "secret": String::new(), "monitor": true,
+            "removed_key_ids": [marker],
+            "key_replacements": [
+                {"key_id": first, "secret": uuid::Uuid::new_v4()},
+                {"key_id": target, "secret": uuid::Uuid::new_v4()}
+            ]
+        });
+        let request = Request::put(format!("/api/v1/providers/{id}"))
+            .header("cookie", format!("sepia_session={session}"))
+            .header("content-type", "application/json")
+            .body(Body::from(input.to_string()))
+            .unwrap();
+        let save = router.clone().oneshot(request);
+        let delete = format!("DELETE FROM provider_keys WHERE id = {target}");
+        let response = match backend {
+            Backend::Sqlite(_) => {
+                // SQLite has one writer. Delete inside the save at the same
+                // two milestones, so its rollback also restores the target.
+                let event = if after_batch {
+                    format!("AFTER UPDATE ON provider_keys WHEN OLD.id = {first}")
+                } else {
+                    format!("AFTER DELETE ON provider_keys WHEN OLD.id = {marker}")
+                };
+                sqlx::query(&format!(
+                    "CREATE TRIGGER interrupt_save {event} BEGIN {delete}; END"
+                ))
+                .execute(&side)
+                .await
+                .unwrap();
+                let response = save.await.unwrap();
+                sqlx::query("DROP TRIGGER interrupt_save")
+                    .execute(&side)
+                    .await
+                    .unwrap();
+                response
+            }
+            Backend::Server(_) => {
+                // The uncommitted DELETE leaves the target visible to preflight
+                // but blocks its UPDATE. For the earlier race, also block the
+                // endpoint UPDATE between the marker DELETE and the batch read.
+                let mut barrier = side.begin().await.unwrap();
+                let deleted = sqlx::query(&delete).execute(&mut *barrier).await.unwrap();
+                assert_eq!(deleted.rows_affected(), 1);
+                if !after_batch {
+                    sqlx::query(&format!(
+                        "SELECT id FROM provider_endpoints WHERE provider_id = {id} FOR UPDATE"
+                    ))
+                    .fetch_one(&mut *barrier)
+                    .await
+                    .unwrap();
+                }
+                // Only the save can lock these rows, after preflight (marker
+                // DELETE) or after the batch read (first replacement UPDATE).
+                let ready = if after_batch { first } else { marker };
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::pin!(save);
+                    tokio::select! {
+                        result = &mut save => panic!(
+                            "save finished before delete commit (after_batch={after_batch}): {}",
+                            result.unwrap().status()
+                        ),
+                        () = wait_for_key_write(&side, ready) => {}
+                    }
+                    barrier.commit().await.unwrap();
+                    save.await.unwrap()
+                })
+                .await
+                .expect("replacement/delete barrier timed out")
+            }
+        };
+        assert_eq!(response.status(), 409, "after_batch={after_batch}");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let error = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert_eq!(error["error"]["code"], "provider_key_conflict");
+        assert_eq!(
+            error["error"]["message"],
+            "provider key changed during save; reload and try again"
+        );
+        assert_eq!(store.provider(id).await.unwrap().name, provider.name);
+        assert_eq!(
+            store.provider_endpoints(id).await.unwrap()[0].endpoint,
+            provider.endpoint
+        );
+        assert!(store.upstream_key_by_id(id, first, keys).await.unwrap() == before);
+        assert_eq!(
+            store.delete_provider_key(id, target).await.unwrap(),
+            matches!(backend, Backend::Sqlite(_))
+        );
+        assert!(store.delete_provider_key(id, marker).await.unwrap());
+        assert_eq!(store.provider_keys(id).await.unwrap().len(), 2);
+    }
+    side.close().await;
+}
+
+async fn read_while_writer_locked(url: &str, store: &Store, provider_id: i64, route_id: i64) {
+    let side = sqlx::AnyPool::connect(url).await.unwrap();
+    let mut writer = side.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sepia_write_lock WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let details = store.provider_list_details().await.unwrap();
+        assert_eq!(details.keys[&provider_id].len(), 2);
+        let snapshots = sepia_gateway::snapshot::Snapshots::load(store)
+            .await
+            .unwrap();
+        let view = snapshots.get();
+        assert_eq!(view.providers[0].id, provider_id);
+        assert_eq!(view.routes[0].id, route_id);
+        assert_eq!(view.routes[0].candidates[0].0, provider_id);
+    })
+    .await
+    .expect("snapshot tried to take the global write lock");
+    writer.rollback().await.unwrap();
+    side.close().await;
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
     // Fresh schema + keystore continuity marker ----------------------------
     let store = backend.connect().await;
+    assert!(store.providers().await.unwrap().is_empty());
+    assert!(
+        store
+            .provider_list_details()
+            .await
+            .unwrap()
+            .modes
+            .is_empty()
+    );
     let instance_guard = store.acquire_instance_lock().await.unwrap();
     if instance_guard.is_some() {
         assert!(
@@ -561,6 +735,9 @@ async fn backend_contract(backend: Backend) {
         })
         .await
         .unwrap();
+    if let Backend::Server(url) = &backend {
+        read_while_writer_locked(url, &store, provider.id, route.id).await;
+    }
     let stored_route = store
         .route_by_id(route.id)
         .await
@@ -753,6 +930,7 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
+    concurrent_replacement_delete(&backend, &state, &session, &provider).await;
     assert_model_sync_toggle(state.clone(), &session, provider.id).await;
     assert_enable_endpoints_reject_a_missing_resource(
         state.clone(),

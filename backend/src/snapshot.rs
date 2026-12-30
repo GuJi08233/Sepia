@@ -81,15 +81,24 @@ pub struct Snapshots {
     refresh: tokio::sync::Mutex<()>,
 }
 async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
-    let settings = store.settings().await?;
-    let prices = store
-        .model_prices()
-        .await?
+    let (settings, prices, metadata, providers, routes, monitors) = store
+        .pool
+        .read_snapshot(async |tx| {
+            let settings = Store::settings_on(&mut *tx).await?;
+            let prices = Store::model_prices_on(&mut *tx).await?;
+            let metadata = Store::metadata_rows(tx).await?;
+            let providers = Store::providers_tx(tx).await?;
+            let routes = Store::routes_tx(tx).await?;
+            let monitors = Store::provider_monitors_on(&mut *tx).await?;
+            Ok((settings, prices, metadata, providers, routes, monitors))
+        })
+        .await?;
+    let prices = prices
         .into_iter()
         .map(|(provider_id, model, input, output, _, _)| ((provider_id, model), (input, output)))
         .collect();
     let mut contexts = HashMap::new();
-    for (model, meta) in store.model_metadata().await? {
+    for (model, meta) in metadata {
         if meta.context_length > 0 {
             contexts
                 .entry(crate::metadata::bare_id(&model))
@@ -98,21 +107,12 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
         }
     }
     Ok(ConfigSnapshot {
-        providers: store
-            .providers()
-            .await?
+        providers: providers
             .into_iter()
             .filter(|provider| provider.enabled)
             .collect(),
-        routes: store
-            .routes()
-            .await?
-            .into_iter()
-            .filter(|route| route.enabled)
-            .collect(),
-        provider_monitors: store
-            .provider_monitors()
-            .await?
+        routes: routes.into_iter().filter(|route| route.enabled).collect(),
+        provider_monitors: monitors
             .into_iter()
             .map(|monitor| (monitor.provider_id, monitor))
             .collect(),

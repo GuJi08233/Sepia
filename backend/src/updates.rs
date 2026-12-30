@@ -1,7 +1,7 @@
 use sqlx::Row;
 use std::collections::HashSet;
 
-use crate::{ProviderProtocol, Store};
+use crate::{ProviderProtocol, Store, database::DatabaseKind, store::ProviderSaveError};
 
 /// Store-level guard for route candidate weights: a supplied non-empty list
 /// must cover every candidate. Management handlers also reject an explicit
@@ -179,20 +179,47 @@ pub(crate) fn validate_http_userinfo(parsed: &url::Url) -> Result<(), String> {
     Ok(())
 }
 
+fn provider_update_error(kind: DatabaseKind, error: sqlx::Error) -> ProviderSaveError {
+    let Some(db) = error
+        .as_database_error()
+        .filter(|db| db.is_unique_violation())
+    else {
+        return ProviderSaveError::Internal;
+    };
+    // Only PostgreSQL exposes the constraint separately. Match the exact
+    // column or quoted index on the other drivers, never the submitted value.
+    let duplicate_name = match kind {
+        DatabaseKind::Postgres => {
+            db.table() == Some("providers") && db.constraint() == Some("providers_name_key")
+        }
+        DatabaseKind::Sqlite => db.message() == "UNIQUE constraint failed: providers.name",
+        DatabaseKind::MySql => {
+            db.message().ends_with("'providers.providers_name'")
+                || db.message().ends_with("'providers_name'")
+        }
+    };
+    if duplicate_name {
+        ProviderSaveError::Validation("provider name already exists".into())
+    } else {
+        ProviderSaveError::Internal
+    }
+}
+
 impl Store {
     /// `group` names a channel group a provider can be on: a built-in one, or
     /// one saved in the console.
-    pub(crate) async fn ensure_channel_group(&self, group: &str) -> Result<(), String> {
+    pub(crate) async fn ensure_channel_group(&self, group: &str) -> Result<(), ProviderSaveError> {
         if crate::policy::is_builtin_channel_group(group) {
             return Ok(());
         }
         let saved = sqlx::query("SELECT id FROM channel_groups WHERE id = ?")
             .bind(group)
             .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         if saved.is_none() {
-            return Err("channel group not found".into());
+            return Err(ProviderSaveError::Validation(
+                "channel group not found".into(),
+            ));
         }
         Ok(())
     }
@@ -206,13 +233,12 @@ impl Store {
         &self,
         provider_id: i64,
         group: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProviderSaveError> {
         let stored: Option<String> =
             sqlx::query_scalar("SELECT group_id FROM providers WHERE id = ?")
                 .bind(provider_id)
                 .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         if stored.as_deref() != Some(group) {
             self.ensure_channel_group(group).await?;
         }
@@ -229,7 +255,7 @@ impl Store {
     pub(crate) async fn update_provider_tx(
         tx: &mut crate::database::DatabaseTransaction<'_>,
         input: ProviderUpdate<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ProviderSaveError> {
         let ProviderUpdate {
             id,
             name,
@@ -243,7 +269,8 @@ impl Store {
             proxy_pool_id,
             rewrite,
         } = input;
-        validate_provider_fields(name, endpoint, models, plugin_id, mode)?;
+        validate_provider_fields(name, endpoint, models, plugin_id, mode)
+            .map_err(ProviderSaveError::Validation)?;
         sqlx::query(
             "UPDATE providers SET name = ?, protocol = ?, endpoint = ?, group_id = ?, enabled = ?, plugin_id = ?, mode = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ?, proxy_pool_id = ? WHERE id = ?",
         )
@@ -254,18 +281,18 @@ impl Store {
         .bind(enabled)
         .bind(plugin_id)
         .bind(mode)
-        .bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?)
-        .bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?)
+        .bind(serde_json::to_string(&rewrite.headers).map_err(|_| ProviderSaveError::Internal)?)
+        .bind(serde_json::to_string(&rewrite.param_replace).map_err(|_| ProviderSaveError::Internal)?)
+        .bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|_| ProviderSaveError::Internal)?)
+        .bind(serde_json::to_string(&rewrite.param_defaults).map_err(|_| ProviderSaveError::Internal)?)
         .bind(proxy_pool_id)
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| provider_update_error(tx.kind(), error))?;
         let mut added: Vec<String> = Vec::new();
         for model in models {
-            let inserted = sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+            let inserted = sqlx::query("INSERT INTO provider_models (provider_id, model) VALUES (?, ?) ON CONFLICT(provider_id, model) DO NOTHING").bind(id).bind(model).execute(&mut *tx).await?;
             if inserted.rows_affected() > 0 {
                 added.push(model.clone());
             }
@@ -279,8 +306,7 @@ impl Store {
             sqlx::query_scalar("SELECT model FROM provider_models WHERE provider_id = ?")
                 .bind(id)
                 .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         for model in &stored_models {
             if keep.contains(model.as_str()) {
                 continue;
@@ -289,14 +315,15 @@ impl Store {
                 .bind(id)
                 .bind(model)
                 .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         }
         // Only NEWLY added models backfill reference prices from the stored
         // catalog: an existing channel keeps every stored price, including
         // cache columns an operator explicitly cleared to 0.
         if !added.is_empty() {
-            Self::backfill_new_models(tx, id, &added).await?;
+            Self::backfill_new_models(tx, id, &added)
+                .await
+                .map_err(|_| ProviderSaveError::Internal)?;
         }
         // Models removed from the catalog can no longer be served: drop their
         // route candidates, then remove only the affected routes left without
@@ -308,8 +335,7 @@ impl Store {
             sqlx::query("SELECT route_id, model FROM route_candidates WHERE provider_id = ?")
                 .bind(id)
                 .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         for row in candidates {
             let model: String = row.get("model");
             if keep.contains(model.as_str()) {
@@ -331,8 +357,7 @@ impl Store {
                 .bind(id)
                 .bind(model.as_str())
                 .execute(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         }
         for route_id in affected {
             sqlx::query(
@@ -341,8 +366,7 @@ impl Store {
             .bind(route_id)
             .bind(route_id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         }
         Ok(())
     }

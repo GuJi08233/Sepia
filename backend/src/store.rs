@@ -1,6 +1,7 @@
 use crate::{
     ClientKey,
     crypto::{KeyStore, password_hash, random_token, token_hash, verify_password},
+    database::{DatabaseKind, DatabaseTransaction},
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,32 @@ use sqlx::{Row, any::AnyPoolOptions};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use zeroize::Zeroizing;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProviderSaveError {
+    #[error("{0}")]
+    Validation(String),
+    #[error("provider key not found")]
+    ReplacementNotFound,
+    #[error("provider key changed during save; reload and try again")]
+    ReplacementConflict,
+    #[error("provider key write failed")]
+    KeyWrite,
+    #[error("provider save failed")]
+    Internal,
+}
+
+impl From<sqlx::Error> for ProviderSaveError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Internal
+    }
+}
+
+impl From<ProviderSaveError> for String {
+    fn from(error: ProviderSaveError) -> Self {
+        error.to_string()
+    }
+}
 
 #[derive(Deserialize)]
 pub struct ProviderKeyReplacement {
@@ -1345,14 +1372,20 @@ impl Store {
             .find(|route| route.id == id))
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
-        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        self.pool.read_snapshot(Self::providers_tx).await
+    }
+
+    pub(crate) async fn providers_tx(
+        tx: &mut DatabaseTransaction<'_>,
+    ) -> Result<Vec<Provider>, String> {
+        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
         // Every provider's models in one read, grouped by provider in model
         // order, instead of one read per provider.
         let mut models: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
         for row in sqlx::query(
             "SELECT provider_id, model FROM provider_models ORDER BY provider_id, model",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?
         {
@@ -1465,8 +1498,14 @@ impl Store {
             .unwrap_or_else(|| Self::default_provider_monitor(provider_id)))
     }
     pub async fn provider_monitors(&self) -> Result<Vec<ProviderMonitor>, String> {
+        Self::provider_monitors_on(&self.pool).await
+    }
+
+    pub(crate) async fn provider_monitors_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<Vec<ProviderMonitor>, String> {
         sqlx::query("SELECT provider_id, enabled, interval_seconds, timeout_seconds, failure_threshold, recovery_threshold, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor ORDER BY provider_id")
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map(|rows| rows.iter().map(Self::provider_monitor_from_row).collect())
             .map_err(|e| e.to_string())
@@ -1792,21 +1831,32 @@ impl Store {
         provider_id: i64,
         endpoints: &[(Option<Option<i64>>, &str)],
     ) -> Result<Vec<ProviderEndpoint>, String> {
+        let (stored, _) =
+            Self::reconcile_provider_endpoints_tx(transaction, provider_id, endpoints).await?;
+        Ok(stored)
+    }
+
+    async fn reconcile_provider_endpoints_tx(
+        transaction: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        endpoints: &[(Option<Option<i64>>, &str)],
+    ) -> Result<(Vec<ProviderEndpoint>, HashSet<i64>), ProviderSaveError> {
         if endpoints.is_empty() {
-            return Err("at least one endpoint required".into());
+            return Err(ProviderSaveError::Validation(
+                "at least one endpoint required".into(),
+            ));
         }
         let existing = sqlx::query(
             "SELECT id FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id",
         )
         .bind(provider_id)
         .fetch_all(&mut *transaction)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let explicit = endpoints.iter().any(|(id, _)| id.is_some());
         if explicit && endpoints.iter().any(|(id, _)| id.is_none()) {
-            return Err(
+            return Err(ProviderSaveError::Validation(
                 "endpoint ids must be supplied for every address or omitted for all".into(),
-            );
+            ));
         }
         let mut retained = Vec::with_capacity(endpoints.len());
         for (index, (id, _)) in endpoints.iter().enumerate() {
@@ -1817,10 +1867,14 @@ impl Store {
             };
             if let Some(id) = id {
                 if !existing.iter().any(|row| row.get::<i64, _>("id") == id) {
-                    return Err("endpoint does not belong to this provider".into());
+                    return Err(ProviderSaveError::Validation(
+                        "endpoint does not belong to this provider".into(),
+                    ));
                 }
                 if retained.contains(&Some(id)) {
-                    return Err("duplicate endpoint id".into());
+                    return Err(ProviderSaveError::Validation(
+                        "duplicate endpoint id".into(),
+                    ));
                 }
             }
             retained.push(id);
@@ -1835,43 +1889,43 @@ impl Store {
                 .bind(index as i64)
                 .bind(id)
                 .execute(&mut *transaction)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
             } else {
                 sqlx::query("INSERT INTO provider_endpoints (provider_id, endpoint, position) VALUES (?, ?, ?)")
                     .bind(provider_id)
                     .bind(endpoint)
                     .bind(index as i64)
                     .execute(&mut *transaction)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
             }
         }
+        let mut removed = HashSet::new();
         for row in &existing {
             if retained.contains(&Some(row.get::<i64, _>("id"))) {
                 continue;
             }
+            let id = row.get::<i64, _>("id");
+            removed.insert(id);
             sqlx::query("DELETE FROM provider_endpoints WHERE id = ?")
-                .bind(row.get::<i64, _>("id"))
+                .bind(id)
                 .execute(&mut *transaction)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         }
         sqlx::query("UPDATE providers SET endpoint = ? WHERE id = ?")
             .bind(endpoints[0].1.trim_end_matches('/'))
             .bind(provider_id)
             .execute(&mut *transaction)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         let rows = sqlx::query("SELECT id, endpoint FROM provider_endpoints WHERE provider_id = ? ORDER BY position, id")
-            .bind(provider_id).fetch_all(&mut *transaction).await.map_err(|e| e.to_string())?;
-        Ok(rows
+            .bind(provider_id).fetch_all(&mut *transaction).await?;
+        let stored = rows
             .into_iter()
             .map(|row| ProviderEndpoint {
                 id: row.get("id"),
                 endpoint: row.get("endpoint"),
             })
-            .collect())
+            .collect();
+        Ok((stored, removed))
     }
 
     /// Metadata, address reconciliation, key changes and the health monitor
@@ -1889,6 +1943,32 @@ impl Store {
         monitor_enabled: Option<bool>,
         key_store: &KeyStore,
     ) -> Result<(), String> {
+        self.save_provider_configuration_checked(
+            input,
+            endpoints,
+            key_scopes,
+            key_updates,
+            replacements,
+            removed_key_ids,
+            monitor_enabled,
+            key_store,
+        )
+        .await
+        .map_err(String::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn save_provider_configuration_checked(
+        &self,
+        input: crate::updates::ProviderUpdate<'_>,
+        endpoints: Option<&[ProviderEndpointSave]>,
+        key_scopes: &[(String, Vec<String>)],
+        key_updates: &[(i64, Option<Vec<String>>)],
+        replacements: &[ProviderKeyReplacement],
+        removed_key_ids: &[i64],
+        monitor_enabled: Option<bool>,
+        key_store: &KeyStore,
+    ) -> Result<(), ProviderSaveError> {
         let id = input.id;
         crate::updates::validate_provider_fields(
             input.name,
@@ -1896,20 +1976,40 @@ impl Store {
             input.models,
             input.plugin_id,
             input.mode,
-        )?;
+        )
+        .map_err(ProviderSaveError::Validation)?;
         if let Some(endpoints) = endpoints {
             for endpoint in endpoints {
-                crate::updates::validate_provider_endpoint(&endpoint.endpoint, input.plugin_id)?;
+                crate::updates::validate_provider_endpoint(&endpoint.endpoint, input.plugin_id)
+                    .map_err(ProviderSaveError::Validation)?;
             }
         }
+        let updated_key_ids: HashSet<i64> = key_updates.iter().map(|(key_id, _)| *key_id).collect();
+        let removed_ids: HashSet<i64> = removed_key_ids.iter().copied().collect();
+        if updated_key_ids.len() != key_updates.len()
+            || removed_ids.len() != removed_key_ids.len()
+            || !updated_key_ids.is_disjoint(&removed_ids)
+        {
+            return Err(ProviderSaveError::Validation(
+                "duplicate provider key change".into(),
+            ));
+        }
+        let mut replaced = HashSet::new();
+        for change in replacements {
+            if change.secret.trim().is_empty()
+                || !replaced.insert(change.key_id)
+                || removed_ids.contains(&change.key_id)
+            {
+                return Err(ProviderSaveError::Validation(
+                    "invalid provider key replacement".into(),
+                ));
+            }
+        }
+
         self.check_provider_group(id, input.group).await?;
         // Reserve the SQLite writer before checking the original addresses so
         // a concurrent commit cannot invalidate the snapshot before UPDATE.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(entry) = endpoints.and_then(|entries| entries.first())
             && entry.endpoint.trim().is_empty()
         {
@@ -1939,50 +2039,90 @@ impl Store {
             for original in std::iter::once(primary).chain(address) {
                 if crate::updates::validate_provider_endpoint(&original, plugin.as_deref()).is_err()
                 {
-                    return Err("provider endpoint requires editing".into());
+                    return Err(ProviderSaveError::Validation(
+                        "provider endpoint requires editing".into(),
+                    ));
                 }
             }
         }
-        Self::update_provider_tx(&mut tx, input).await?;
+        let result = Self::save_provider_configuration_tx(
+            &mut tx,
+            input,
+            endpoints,
+            key_scopes,
+            key_updates,
+            replacements,
+            removed_key_ids,
+            monitor_enabled,
+            key_store,
+        )
+        .await;
+        match result {
+            Ok(()) => Ok(tx.commit().await?),
+            Err(error) => {
+                tx.rollback().await?;
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_provider_configuration_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        input: crate::updates::ProviderUpdate<'_>,
+        endpoints: Option<&[ProviderEndpointSave]>,
+        key_scopes: &[(String, Vec<String>)],
+        key_updates: &[(i64, Option<Vec<String>>)],
+        replacements: &[ProviderKeyReplacement],
+        removed_key_ids: &[i64],
+        monitor_enabled: Option<bool>,
+        key_store: &KeyStore,
+    ) -> Result<(), ProviderSaveError> {
+        let id = input.id;
+        Self::update_provider_tx(tx, input).await?;
         for key_id in key_updates
             .iter()
             .map(|(key_id, _)| key_id)
             .chain(removed_key_ids)
-            .chain(replacements.iter().map(|change| &change.key_id))
         {
             let belongs = sqlx::query_scalar::<_, i64>(
                 "SELECT id FROM provider_keys WHERE id = ? AND provider_id = ?",
             )
             .bind(key_id)
             .bind(id)
-            .fetch_optional(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .fetch_optional(&mut *tx)
+            .await?;
             if belongs.is_none() {
-                return Err("provider key not found".into());
+                return Err(ProviderSaveError::Validation(
+                    "provider key not found".into(),
+                ));
             }
         }
-        let updated_key_ids: HashSet<i64> = key_updates.iter().map(|(key_id, _)| *key_id).collect();
-        let removed_ids: HashSet<i64> = removed_key_ids.iter().copied().collect();
-        if updated_key_ids.len() != key_updates.len()
-            || removed_ids.len() != removed_key_ids.len()
-            || removed_key_ids
-                .iter()
-                .any(|key_id| updated_key_ids.contains(key_id))
-        {
-            return Err("duplicate provider key change".into());
+        let mut original_endpoints = HashMap::with_capacity(replacements.len());
+        for change in replacements {
+            let endpoint = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT endpoint_id FROM provider_keys WHERE id = ? AND provider_id = ?",
+            )
+            .bind(change.key_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ProviderSaveError::ReplacementNotFound)?;
+            original_endpoints.insert(change.key_id, endpoint);
         }
         for key_id in removed_key_ids {
             sqlx::query("DELETE FROM provider_keys WHERE id = ? AND provider_id = ?")
                 .bind(key_id)
                 .bind(id)
-                .execute(&mut tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .execute(&mut *tx)
+                .await?;
         }
-        if let Some(endpoints) = endpoints {
-            Self::save_provider_endpoints_tx(&mut tx, id, endpoints, key_store).await?;
-        }
+        let removed_endpoints = match endpoints {
+            Some(endpoints) => {
+                Self::save_provider_endpoints_tx(tx, id, endpoints, key_store).await?
+            }
+            None => HashSet::new(),
+        };
         // Reconcile addresses first so a removed key cannot be replaced and a
         // newly inserted duplicate is visible in the same transaction.
         // The replacement checks and the model scopes below read one copy of
@@ -1995,50 +2135,54 @@ impl Store {
                 "SELECT id, endpoint_id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
             )
             .bind(id)
-            .fetch_all(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .fetch_all(&mut *tx)
+            .await?;
             for row in rows {
                 let endpoint_id: Option<i64> = row.get("endpoint_id");
                 stored.push((
                     row.get("id"),
                     endpoint_id.unwrap_or(0),
-                    key_store.decrypt(
-                        &row.get::<String, _>("nonce"),
-                        &row.get::<String, _>("ciphertext"),
-                    )?,
+                    key_store
+                        .decrypt(
+                            &row.get::<String, _>("nonce"),
+                            &row.get::<String, _>("ciphertext"),
+                        )
+                        .map_err(|_| ProviderSaveError::Internal)?,
                 ));
             }
         }
-        let mut replaced = HashSet::new();
         for change in replacements {
             let secret = change.secret.trim();
-            if secret.is_empty()
-                || !replaced.insert(change.key_id)
-                || removed_ids.contains(&change.key_id)
-            {
-                return Err("invalid provider key replacement".into());
-            }
-            let address = match stored
+            let Some(index) = stored
                 .iter()
-                .find(|(key_id, _, _)| *key_id == change.key_id)
-            {
-                Some((_, address, _)) => *address,
-                None => return Err("provider key address was removed".into()),
+                .position(|(key_id, _, _)| *key_id == change.key_id)
+            else {
+                if original_endpoints[&change.key_id]
+                    .is_some_and(|id| removed_endpoints.contains(&id))
+                {
+                    return Err(ProviderSaveError::Validation(
+                        "provider key address was removed".into(),
+                    ));
+                }
+                return Err(ProviderSaveError::ReplacementConflict);
             };
+            let address = stored[index].1;
             if stored.iter().any(|(key_id, endpoint_id, existing)| {
                 *key_id != change.key_id && *endpoint_id == address && existing.as_str() == secret
             }) {
-                return Err("duplicate provider key on this address".into());
+                return Err(ProviderSaveError::Validation(
+                    "duplicate provider key on this address".into(),
+                ));
             }
-            let (nonce, ciphertext) = key_store.encrypt(secret)?;
-            sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
-                .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut tx).await.map_err(|e| e.to_string())?;
-            if let Some((_, _, existing)) = stored
-                .iter_mut()
-                .find(|(key_id, _, _)| *key_id == change.key_id)
-            {
-                *existing = Zeroizing::new(secret.to_string());
+            let (nonce, ciphertext) = key_store
+                .encrypt(secret)
+                .map_err(|_| ProviderSaveError::Internal)?;
+            let result = sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
+                .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut *tx).await?;
+            match result.rows_affected() {
+                1 => stored[index].2 = Zeroizing::new(secret.to_string()),
+                0 => return Err(ProviderSaveError::ReplacementConflict),
+                _ => return Err(ProviderSaveError::Internal),
             }
         }
         if !key_scopes.is_empty() {
@@ -2050,11 +2194,13 @@ impl Store {
             for (key_id, _, secret) in &stored {
                 if let Some(models) = scopes.get(secret.as_str()) {
                     sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ?")
-                        .bind(serde_json::to_string(models).map_err(|e| e.to_string())?)
+                        .bind(
+                            serde_json::to_string(models)
+                                .map_err(|_| ProviderSaveError::Internal)?,
+                        )
                         .bind(*key_id)
-                        .execute(&mut tx)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                        .execute(&mut *tx)
+                        .await?;
                 }
             }
         }
@@ -2064,11 +2210,12 @@ impl Store {
             )
             .bind(key_id)
             .bind(id)
-            .fetch_optional(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .fetch_optional(&mut *tx)
+            .await?;
             if exists.is_none() {
-                return Err("provider key address was removed".into());
+                return Err(ProviderSaveError::Validation(
+                    "provider key address was removed".into(),
+                ));
             }
             sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ? AND provider_id = ?")
                 .bind(
@@ -2076,18 +2223,20 @@ impl Store {
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()
-                        .map_err(|e| e.to_string())?,
+                        .map_err(|_| ProviderSaveError::Internal)?,
                 )
                 .bind(key_id)
                 .bind(id)
-                .execute(&mut tx)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| ProviderSaveError::KeyWrite)?;
         }
         if let Some(enabled) = monitor_enabled {
-            Self::set_provider_monitor_enabled_tx(&mut tx, id, enabled).await?;
+            Self::set_provider_monitor_enabled_tx(tx, id, enabled)
+                .await
+                .map_err(|_| ProviderSaveError::Internal)?;
         }
-        tx.commit().await.map_err(|e| e.to_string())
+        Ok(())
     }
 
     async fn save_provider_endpoints_tx(
@@ -2095,21 +2244,25 @@ impl Store {
         id: i64,
         endpoints: &[ProviderEndpointSave],
         key_store: &KeyStore,
-    ) -> Result<(), String> {
+    ) -> Result<HashSet<i64>, ProviderSaveError> {
         let addresses: Vec<_> = endpoints
             .iter()
             .map(|entry| (entry.id, entry.endpoint.as_str()))
             .collect();
-        let stored = Self::sync_provider_endpoints_tx(tx, id, &addresses).await?;
+        let (stored, removed) = Self::reconcile_provider_endpoints_tx(tx, id, &addresses).await?;
         for (entry, endpoint) in endpoints.iter().zip(stored) {
             let existing = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND endpoint_id = ?")
-                .bind(id).bind(endpoint.id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
+                .bind(id).bind(endpoint.id).fetch_all(&mut *tx).await?;
             let mut secrets = Vec::with_capacity(existing.len());
             for row in existing {
-                secrets.push(key_store.decrypt(
-                    &row.get::<String, _>("nonce"),
-                    &row.get::<String, _>("ciphertext"),
-                )?);
+                secrets.push(
+                    key_store
+                        .decrypt(
+                            &row.get::<String, _>("nonce"),
+                            &row.get::<String, _>("ciphertext"),
+                        )
+                        .map_err(|_| ProviderSaveError::Internal)?,
+                );
             }
             for (secret, models) in &entry.keys {
                 if secrets
@@ -2118,16 +2271,19 @@ impl Store {
                 {
                     continue;
                 }
-                let (nonce, ciphertext) = key_store.encrypt(secret)?;
+                let (nonce, ciphertext) = key_store
+                    .encrypt(secret)
+                    .map_err(|_| ProviderSaveError::Internal)?;
                 sqlx::query("INSERT INTO provider_keys (provider_id, nonce, ciphertext, models, endpoint_id) VALUES (?, ?, ?, ?, ?)")
                     .bind(id).bind(nonce).bind(ciphertext)
-                    .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|e| e.to_string())?)
-                    .bind(endpoint.id).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+                    .bind(models.as_ref().map(serde_json::to_string).transpose().map_err(|_| ProviderSaveError::Internal)?)
+                    .bind(endpoint.id).execute(&mut *tx).await.map_err(|_| ProviderSaveError::KeyWrite)?;
                 secrets.push(zeroize::Zeroizing::new(secret.clone()));
             }
         }
-        Ok(())
+        Ok(removed)
     }
+
     // Direct address writes lack plugin context. Leave scheme and empty
     // address rules to the full configuration paths.
     fn validate_endpoint_userinfo(endpoint: &str) -> Result<(), String> {
@@ -2439,8 +2595,14 @@ impl Store {
 
     /// Every provider's enabled keys by provider id, each list in key order.
     pub async fn provider_keys_map(&self) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
+        Self::provider_keys_map_on(&self.pool).await
+    }
+
+    async fn provider_keys_map_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
         let rows = sqlx::query("SELECT provider_id, id, models, endpoint_id FROM provider_keys WHERE disabled = 0 ORDER BY provider_id, id")
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| e.to_string())?;
         let mut keys: HashMap<i64, Vec<ProviderKeyInfo>> = HashMap::new();
@@ -2462,8 +2624,14 @@ impl Store {
 
     /// Every provider's channel mode by provider id.
     pub async fn provider_modes(&self) -> Result<HashMap<i64, String>, String> {
+        Self::provider_modes_on(&self.pool).await
+    }
+
+    async fn provider_modes_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, String>, String> {
         sqlx::query("SELECT id, mode FROM providers")
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map(|rows| {
                 rows.iter()
@@ -2477,8 +2645,14 @@ impl Store {
     pub async fn provider_endpoints_map(
         &self,
     ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
+        Self::provider_endpoints_map_on(&self.pool).await
+    }
+
+    async fn provider_endpoints_map_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
         let rows = sqlx::query("SELECT provider_id, id, endpoint FROM provider_endpoints ORDER BY provider_id, position, id")
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| e.to_string())?;
         let mut endpoints: HashMap<i64, Vec<ProviderEndpoint>> = HashMap::new();
@@ -2499,13 +2673,20 @@ impl Store {
     pub async fn provider_model_sync_states(
         &self,
     ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
+        Self::provider_model_sync_states_on(&self.pool, self.pool.kind()).await
+    }
+
+    async fn provider_model_sync_states_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+        kind: DatabaseKind,
+    ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
         // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
-        let rows = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
+        let rows = sqlx::query(if kind == DatabaseKind::MySql {
             "SELECT provider_id, CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync"
         } else {
             "SELECT provider_id, enabled, last_attempt_at, last_error FROM provider_model_sync"
         })
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(|error| error.to_string())?;
         Ok(rows
@@ -2523,15 +2704,35 @@ impl Store {
             .collect())
     }
 
-    /// [`Self::provider_list_details`] in one call: one read per table.
+    pub(crate) async fn provider_listing(
+        &self,
+    ) -> Result<(Vec<Provider>, ProviderListDetails), String> {
+        self.pool
+            .read_snapshot(async |tx| {
+                let providers = Self::providers_tx(tx).await?;
+                let details = Self::provider_list_details_tx(tx).await?;
+                Ok((providers, details))
+            })
+            .await
+    }
+
+    /// Fetch all providers' details in one snapshot, one read per table.
     pub async fn provider_list_details(&self) -> Result<ProviderListDetails, String> {
+        self.pool
+            .read_snapshot(Self::provider_list_details_tx)
+            .await
+    }
+
+    async fn provider_list_details_tx(
+        tx: &mut DatabaseTransaction<'_>,
+    ) -> Result<ProviderListDetails, String> {
+        let kind = tx.kind();
         Ok(ProviderListDetails {
-            keys: self.provider_keys_map().await?,
-            modes: self.provider_modes().await?,
-            endpoints: self.provider_endpoints_map().await?,
-            sync_states: self.provider_model_sync_states().await?,
-            monitors: self
-                .provider_monitors()
+            keys: Self::provider_keys_map_on(&mut *tx).await?,
+            modes: Self::provider_modes_on(&mut *tx).await?,
+            endpoints: Self::provider_endpoints_map_on(&mut *tx).await?,
+            sync_states: Self::provider_model_sync_states_on(&mut *tx, kind).await?,
+            monitors: Self::provider_monitors_on(&mut *tx)
                 .await?
                 .into_iter()
                 .map(|monitor| (monitor.provider_id, monitor))
@@ -3039,10 +3240,16 @@ impl Store {
     }
 
     pub async fn model_prices(&self) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
+        Self::model_prices_on(&self.pool).await
+    }
+
+    pub(crate) async fn model_prices_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    ) -> Result<Vec<(i64, String, i64, i64, i64, i64)>, String> {
         // Same configured-price gate as billing (`quota::PRICED_GATE`): both
         // prices > 0. Input-only sync fills stay display-only in the catalog.
         let rows = sqlx::query(&format!("SELECT provider_id, model, input_price_micros, output_price_micros, cache_read_price_micros, cache_write_price_micros FROM provider_models WHERE {}", crate::quota::PRICED_GATE))
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| e.to_string())?;
         Ok(rows
@@ -3390,16 +3597,20 @@ impl Store {
         Ok(())
     }
     pub async fn routes(&self) -> Result<Vec<Route>, String> {
+        self.pool.read_snapshot(Self::routes_tx).await
+    }
+
+    pub(crate) async fn routes_tx(tx: &mut DatabaseTransaction<'_>) -> Result<Vec<Route>, String> {
         let rows = sqlx::query(
             "SELECT id, slug, name, description, patterns, is_default, list_members, enabled, strategy, max_attempts, headers, param_replace, prompt_replace, param_defaults FROM routes ORDER BY position",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         let mut routes = Vec::new();
         for row in rows {
             let id = row.get("id");
-            let candidate_rows = sqlx::query("SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ? ORDER BY position").bind(id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+            let candidate_rows = sqlx::query("SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ? ORDER BY position").bind(id).fetch_all(&mut *tx).await.map_err(|e| e.to_string())?;
             let candidates = candidate_rows
                 .iter()
                 .map(|r| (r.get("provider_id"), r.get("model")))
@@ -3945,27 +4156,23 @@ impl Store {
     }
     pub async fn plugin_records(&self) -> Result<Vec<PluginRecord>, String> {
         let rows = sqlx::query("SELECT id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at FROM plugins ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
-        let column_error = |e: sqlx::Error| e.to_string();
         rows.into_iter()
             .map(|row| {
                 Ok(PluginRecord {
-                    id: row.try_get("id").map_err(column_error)?,
-                    name: row.try_get("name").map_err(column_error)?,
-                    version: row.try_get("version").map_err(column_error)?,
-                    enabled: row.try_get("enabled").map_err(column_error)?,
-                    status: row.try_get("status").map_err(column_error)?,
-                    manifest: serde_json::from_str(row.try_get("manifest").map_err(column_error)?)
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    version: row.get("version"),
+                    enabled: row.get("enabled"),
+                    status: row.get("status"),
+                    manifest: serde_json::from_str(row.get("manifest"))
                         .map_err(|e| e.to_string())?,
-                    config: serde_json::from_str(row.try_get("config").map_err(column_error)?)
+                    config: serde_json::from_str(row.get("config")).map_err(|e| e.to_string())?,
+                    wasm: row.get("wasm"),
+                    ui_bundle: serde_json::from_str(row.get("ui_bundle"))
                         .map_err(|e| e.to_string())?,
-                    wasm: row.try_get("wasm").map_err(column_error)?,
-                    ui_bundle: serde_json::from_str(
-                        row.try_get("ui_bundle").map_err(column_error)?,
-                    )
-                    .map_err(|e| e.to_string())?,
-                    sha256: row.try_get("sha256").map_err(column_error)?,
-                    installed_at: row.try_get("installed_at").map_err(column_error)?,
-                    updated_at: row.try_get("updated_at").map_err(column_error)?,
+                    sha256: row.get("sha256"),
+                    installed_at: row.get("installed_at"),
+                    updated_at: row.get("updated_at"),
                 })
             })
             .collect()
@@ -3978,34 +4185,11 @@ impl Store {
             .find(|record| record.id == id))
     }
     pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
-        self.insert_plugin_checked(record, replace, None).await
-    }
-    pub(crate) async fn reviewed_plugin_is_enabled(
-        &self,
-        id: &str,
-        sha256: &str,
-    ) -> Result<bool, String> {
-        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = 1 AND status <> 'uninstalling'")
-            .bind(id)
-            .bind(sha256)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some())
-    }
-    pub(crate) async fn insert_plugin_checked(
-        &self,
-        record: &PluginRecord,
-        replace: bool,
-        reviewed_sha256: Option<&str>,
-    ) -> Result<(), String> {
         let manifest = serde_json::to_string(&record.manifest).map_err(|e| e.to_string())?;
         let config = serde_json::to_string(&record.config).map_err(|e| e.to_string())?;
         let ui_bundle = serde_json::to_string(&record.ui_bundle).map_err(|e| e.to_string())?;
         if replace {
-            // A concurrent enable during validation must not activate an upgrade
-            // reviewed as disabled. The replacement inherits record.enabled.
-            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
+            sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ?")
                 .bind(&record.name)
                 .bind(&record.version)
                 .bind(&record.status)
@@ -4015,15 +4199,9 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.updated_at)
                 .bind(&record.id)
-                .bind(reviewed_sha256.is_none())
-                .bind(reviewed_sha256.unwrap_or_default())
-                .bind(record.enabled)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
-                return Err("plugin changed during installation, review it again".into());
-            }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&record.id)
@@ -4043,22 +4221,6 @@ impl Store {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-    // An upgrade can replace the package between the review check and this write.
-    pub(crate) async fn enable_reviewed_plugin(
-        &self,
-        id: &str,
-        sha256: &str,
-    ) -> Result<bool, String> {
-        let result = sqlx::query("UPDATE plugins SET enabled = ?, status = 'enabled', updated_at = ? WHERE id = ? AND sha256 = ? AND status <> 'uninstalling'")
-            .bind(true)
-            .bind(Utc::now().to_rfc3339())
-            .bind(id)
-            .bind(sha256)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(result.rows_affected() > 0)
     }
     pub async fn set_plugin_enabled(
         &self,
@@ -4175,25 +4337,6 @@ impl Store {
         sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ?")
             .bind(plugin_id)
             .bind(key)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// Expiry cleanup must not remove a replacement issued after the read.
-    pub(crate) async fn plugin_secret_delete_if_unchanged(
-        &self,
-        plugin_id: &str,
-        key: &str,
-        nonce: &str,
-        ciphertext: &str,
-    ) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ? AND nonce = ? AND ciphertext = ?")
-            .bind(plugin_id)
-            .bind(key)
-            .bind(nonce)
-            .bind(ciphertext)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

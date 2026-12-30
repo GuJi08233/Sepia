@@ -864,6 +864,10 @@ async fn rejected_provider_save_rolls_back_addresses_keys_and_metadata() {
         .unwrap();
     assert_eq!(failed.status(), 400);
     assert_eq!(
+        failed.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"provider name already exists"}})
+    );
+    assert_eq!(
         store.provider(provider.id).await.unwrap().name,
         provider.name
     );
