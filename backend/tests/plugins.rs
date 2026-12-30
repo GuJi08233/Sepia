@@ -1085,6 +1085,62 @@ async fn plugin_install_enable_hooks_and_lifecycle() {
 }
 
 #[tokio::test]
+async fn delete_resumes_interrupted_uninstall_and_allows_reinstall() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("uninstall.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    let base = format!("http://{address}");
+    let plugin = format!("{base}/api/v1/plugins/echo");
+    let package = package_bytes(&manifest_json(), Some("echo"));
+    install_stored(&client, &base, &cookie, package.clone()).await;
+    store.plugin_kv_set("echo", "old", "value").await.unwrap();
+
+    // Simulate a DELETE interrupted before runtime reload and physical deletion.
+    store
+        .set_plugin_enabled("echo", false, "uninstalling")
+        .await
+        .unwrap();
+    for request in [
+        client
+            .post(format!("{plugin}/enabled"))
+            .json(&json!({"enabled": true})),
+        client
+            .put(format!("{plugin}/config"))
+            .json(&json!({"changed": true})),
+    ] {
+        let response = request.header("cookie", &cookie).send().await.unwrap();
+        assert_eq!(response.status(), 409);
+    }
+    let (status, _) = post_install(&client, &base, &cookie, package.clone()).await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        store.plugin("echo").await.unwrap().unwrap().status,
+        "uninstalling"
+    );
+
+    let deleted = client
+        .delete(&plugin)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert!(store.plugin("echo").await.unwrap().is_none());
+    assert!(store.plugin_kv_get("echo", "old").await.unwrap().is_none());
+
+    install_stored(&client, &base, &cookie, package).await;
+    // A concurrent retry that finished reloading late must leave the new row alone.
+    store.delete_plugin("echo").await.unwrap();
+    let reinstalled = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(reinstalled.status, "disabled");
+    assert_eq!(reinstalled.config, json!({}));
+}
+
+#[tokio::test]
 async fn plugin_ui_bundle_rewrites_relative_scripts_and_es_modules() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("ui-bundle.db"))

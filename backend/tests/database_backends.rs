@@ -24,6 +24,7 @@ use sepia_gateway::{
     store::PluginRecord,
 };
 use serde_json::json;
+use sqlx::Connection;
 
 const SQLITE_FILE: &str = "backend-contract.db";
 const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
@@ -271,6 +272,178 @@ async fn postgres_backend_contract_when_test_server_configured() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_instance_locks_exclude_legacy_and_retry_after_failure() {
+    use sepia_gateway::{
+        database::{DatabasePool, InstanceLock},
+        db_settings::{DatabaseConfig, acquire_migration_lock_raw, preflight},
+    };
+
+    // Dropping a guard can return before PostgreSQL has closed its session.
+    async fn instance_after_release(pool: &DatabasePool) -> InstanceLock {
+        for _ in 0..20 {
+            match pool.acquire_instance_lock().await {
+                Ok(Some(lock)) => return lock,
+                Ok(None) => unreachable!(),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        panic!("the instance lock must be retryable");
+    }
+
+    async fn legacy_after_release(url: &str) -> sqlx::AnyConnection {
+        for _ in 0..20 {
+            let mut probe = sqlx::AnyConnection::connect(url).await.unwrap();
+            if sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock(7365704261)")
+                .fetch_one(&mut probe)
+                .await
+                .unwrap()
+            {
+                return probe;
+            }
+            drop(probe);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the legacy key must be retryable after release");
+    }
+
+    let kind = DatabaseKind::Postgres;
+    let Some(base_url) = configured_test_server(POSTGRES_URL, kind) else {
+        return;
+    };
+    let first = IsolatedDatabase::create(kind, &base_url).await.unwrap();
+    let second = match IsolatedDatabase::create(kind, &base_url).await {
+        Ok(database) => database,
+        Err(error) => {
+            first.teardown().await;
+            panic!("cannot isolate second database: {error}");
+        }
+    };
+    let a = DatabaseConfig {
+        kind,
+        url: first.url(),
+    };
+    let b = DatabaseConfig {
+        kind,
+        url: second.url(),
+    };
+    let a_url = a.url.clone();
+    let b_url = b.url.clone();
+    let outcome = tokio::spawn(async move {
+        install_drivers();
+        let pool = DatabasePool::new(sqlx::AnyPool::connect(&a_url).await.unwrap(), kind);
+
+        // An old process holding the bigint key excludes a new process before
+        // it can acquire either of its two keys.
+        let mut legacy = sqlx::AnyConnection::connect(&a_url).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock(7365704261)",)
+                .fetch_one(&mut legacy)
+                .await
+                .unwrap()
+        );
+        assert!(pool.acquire_instance_lock().await.is_err());
+        assert!(
+            acquire_migration_lock_raw(&DatabaseConfig {
+                kind,
+                url: a_url.clone(),
+            })
+            .await
+            .is_err()
+        );
+        drop(legacy);
+
+        // Once the old holder is gone, acquisition can be retried.
+        let instance = instance_after_release(&pool).await;
+
+        // The reverse mixed-version order is excluded too.
+        let mut old_probe = sqlx::AnyConnection::connect(&a_url).await.unwrap();
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock(7365704261)",)
+                .fetch_one(&mut old_probe)
+                .await
+                .unwrap()
+        );
+        drop(old_probe);
+        drop(instance);
+
+        drop(legacy_after_release(&a_url).await);
+
+        // A new-only holder simulates the first rollout. The failed second
+        // acquisition must release the legacy key so a retry can proceed.
+        let mut new_holder = sqlx::AnyConnection::connect(&a_url).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_catalog.pg_try_advisory_lock(1397051465, oid::integer) \
+             FROM pg_catalog.pg_database WHERE datname = current_database()",
+            )
+            .fetch_one(&mut new_holder)
+            .await
+            .unwrap()
+        );
+        assert!(pool.acquire_instance_lock().await.is_err());
+        let mut legacy_after_failure = sqlx::AnyConnection::connect(&a_url).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_try_advisory_lock(7365704261)",)
+                .fetch_one(&mut legacy_after_failure)
+                .await
+                .unwrap()
+        );
+        drop(legacy_after_failure);
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_catalog.pg_advisory_unlock(1397051465, oid::integer) \
+             FROM pg_catalog.pg_database WHERE datname = current_database()",
+            )
+            .fetch_one(&mut new_holder)
+            .await
+            .unwrap()
+        );
+        drop(new_holder);
+        drop(instance_after_release(&pool).await);
+
+        // The old and new keys remain database-local, so a legacy holder in A
+        // does not block a new holder in B. Preflight also acquires and releases
+        // the pair on its dedicated connection.
+        let legacy_other = legacy_after_release(&a_url).await;
+
+        let directory = tempfile::tempdir().unwrap();
+        preflight(
+            &DatabaseConfig {
+                kind,
+                url: b_url.clone(),
+            },
+            directory.path(),
+            &KeyStore::testing(),
+            "migrate",
+        )
+        .await
+        .expect("preflight can acquire and release the other database's lock");
+        let _migration = acquire_migration_lock_raw(&DatabaseConfig {
+            kind,
+            url: b_url.clone(),
+        })
+        .await
+        .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT d.oid) FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+             WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 \
+             AND l.classid = 1397051465 AND l.objid = d.oid \
+             AND d.datname::text IN (current_database()::text, $1)",
+        )
+        .bind(database_name(&b_url).unwrap())
+        .fetch_one(pool.raw())
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        drop(legacy_other);
+    })
+    .await;
+    second.teardown().await;
+    first.teardown().await;
+    report(outcome);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mysql_backend_contract_when_test_server_configured() {
     let Some(base_url) = configured_test_server(MYSQL_URL, DatabaseKind::MySql) else {
         return;
@@ -413,6 +586,190 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
             .unwrap();
         assert_eq!(key.enabled, enabled, "client key");
     }
+}
+
+fn admin_json(
+    session: &str,
+    request: axum::http::request::Builder,
+    body: &impl serde::Serialize,
+) -> axum::http::Request<axum::body::Body> {
+    request
+        .header("cookie", format!("sepia_session={session}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+async fn assert_plugin_config_write_guard(state: &AppState, session: &str) {
+    use tower::ServiceExt;
+
+    let router = sepia_gateway::server::app(state.clone());
+    let put = |body: &serde_json::Value| {
+        admin_json(
+            session,
+            axum::http::Request::put("/api/v1/plugins/contract-plugin/config"),
+            body,
+        )
+    };
+    let saved = json!({"changed": true});
+    for _ in 0..2 {
+        let response = router.clone().oneshot(put(&saved)).await.unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    let store = &state.store;
+    store
+        .set_plugin_enabled("contract-plugin", false, "uninstalling")
+        .await
+        .unwrap();
+    let response = router.clone().oneshot(put(&json!({}))).await.unwrap();
+    assert_eq!(response.status(), 409);
+    let record = store.plugin("contract-plugin").await.unwrap().unwrap();
+    assert_eq!(record.status, "uninstalling");
+    assert_eq!(record.config, saved);
+
+    // Keep the uninstall row between its marker update and deletion while
+    // concurrent status writers try to overwrite it.
+    let (marked_tx, marked_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let deleting_store = store.clone();
+    let delete_task = tokio::spawn(async move {
+        marked_tx.send(()).unwrap();
+        resume_rx.await.unwrap();
+        deleting_store
+            .delete_plugin("contract-plugin")
+            .await
+            .unwrap();
+    });
+    marked_rx.await.unwrap();
+
+    let direct_toggle = store
+        .set_plugin_enabled("contract-plugin", true, "enabled")
+        .await;
+    assert_eq!(
+        direct_toggle.unwrap_err().to_string(),
+        "plugin is uninstalling"
+    );
+    let toggle = router
+        .clone()
+        .oneshot(admin_json(
+            session,
+            axum::http::Request::post("/api/v1/plugins/contract-plugin/enabled"),
+            &json!({"enabled": true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(toggle.status(), 409);
+
+    let replacement = store.plugin("contract-plugin").await.unwrap().unwrap();
+    let overwrite = store.insert_plugin(&replacement, true).await;
+    assert!(matches!(
+        overwrite,
+        Err(message) if message == "plugin is uninstalling"
+    ));
+
+    resume_tx.send(()).unwrap();
+    delete_task.await.unwrap();
+    let response = router.oneshot(put(&json!({}))).await.unwrap();
+    assert_eq!(response.status(), 404);
+    assert!(store.plugin("contract-plugin").await.unwrap().is_none());
+}
+
+async fn assert_policy_requires_live_key(
+    state: &AppState,
+    session: &str,
+    side: &sqlx::AnyPool,
+    key_id: i64,
+) {
+    use sepia_gateway::policy::ClientPolicy;
+    use tower::ServiceExt;
+
+    let router = sepia_gateway::server::app(state.clone());
+    let post = |id: i64, policy: &ClientPolicy| {
+        admin_json(
+            session,
+            axum::http::Request::post(format!("/api/v1/keys/{id}/policy")),
+            policy,
+        )
+    };
+    let mut policy = ClientPolicy {
+        ip_whitelist: vec!["192.0.2.1".into()],
+        ..Default::default()
+    };
+    let missing = router
+        .clone()
+        .oneshot(post(999_999_999, &policy))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let orphan = sqlx::query(
+        "SELECT client_key_id FROM client_key_policies WHERE client_key_id = 999999999",
+    )
+    .fetch_optional(side)
+    .await
+    .unwrap();
+    assert!(orphan.is_none());
+
+    let store = &state.store;
+    let save = |policy: &ClientPolicy| router.clone().oneshot(post(key_id, policy));
+    assert_eq!(save(&policy).await.unwrap().status(), 200);
+    policy.ip_whitelist = vec!["invalid".into()];
+    assert_eq!(save(&policy).await.unwrap().status(), 400);
+    assert!(store.begin_delete_client_key(key_id).await.unwrap());
+    assert_eq!(save(&ClientPolicy::default()).await.unwrap().status(), 404);
+    assert_eq!(
+        store.client_policy(key_id).await.unwrap().ip_whitelist,
+        ["192.0.2.1"]
+    );
+    assert!(store.finish_delete_client_key(key_id).await.unwrap());
+}
+
+async fn assert_realtime_retention(store: &Store, side: &sqlx::AnyPool) {
+    // All four sessions share an expired parent. Only the terminal session
+    // with an old end time should disappear, even with a fresh frame.
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at)
+         VALUES ('rt-parent', 'openai', 'm', 'success', '2000-01-01T00:00:00Z')",
+    )
+    .execute(side)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO realtime_sessions (id, request_id, transport, protocol, model, status, started_at, ended_at) VALUES
+         ('expired', 'rt-parent', 'websocket', 'openai', 'm', 'cancelled', '2000-01-01T00:00:00Z', '2000-01-02T00:00:00Z'),
+         ('recent', 'rt-parent', 'websocket', 'openai', 'm', 'success', '2000-01-01T00:00:00Z', '2099-01-01T00:00:00Z'),
+         ('active', 'rt-parent', 'websocket', 'openai', 'm', 'open', '2000-01-01T00:00:00Z', '2000-01-02T00:00:00Z'),
+         ('starting', 'rt-parent', 'websocket', 'openai', 'm', 'connecting', '2000-01-01T00:00:00Z', NULL)",
+    ).execute(side).await.unwrap();
+    for session_id in ["expired", "recent", "active", "starting"] {
+        store
+            .record_realtime_event(sepia_gateway::observability::RealtimeEvent {
+                session_id,
+                sequence: 1,
+                direction: "client_to_upstream",
+                frame_type: "text",
+                event_type: None,
+                byte_count: 2,
+                payload_preview: None,
+            })
+            .await
+            .unwrap();
+    }
+    let events = sepia_gateway::events::Events::new();
+    store
+        .set_setting("body_retention_days", &json!(0))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 2);
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT s.id FROM realtime_sessions s JOIN realtime_events e ON e.session_id = s.id ORDER BY s.id",
+    ).fetch_all(side).await.unwrap();
+    assert_eq!(kept, ["active", "recent", "starting"]);
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
 }
 
 async fn backend_contract(backend: Backend) {
@@ -1245,21 +1602,7 @@ async fn backend_contract(backend: Backend) {
     let disabled = store.plugin("contract-plugin").await.unwrap().unwrap();
     assert!(!disabled.enabled);
     assert_eq!(disabled.status, "disabled");
-    store
-        .set_plugin_config("contract-plugin", &json!({"changed": true}))
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .plugin("contract-plugin")
-            .await
-            .unwrap()
-            .unwrap()
-            .config,
-        json!({"changed": true})
-    );
-    store.delete_plugin("contract-plugin").await.unwrap();
-    assert!(store.plugin("contract-plugin").await.unwrap().is_none());
+    assert_plugin_config_write_guard(&state, &session).await;
 
     // Channel removal detaches attempt history on every engine ------------
     let doomed = store
@@ -1344,7 +1687,6 @@ async fn backend_contract(backend: Backend) {
     .await
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
-    side.close().await;
     // The key panel's read is scoped to the key's own rows on every engine:
     // the closed hour from the rollup (the id stored as text) and the current
     // hour from the raw rows (the id bound as an integer).
@@ -1362,6 +1704,7 @@ async fn backend_contract(backend: Backend) {
         .await
         .expect("a key without traffic must answer on this engine");
     assert_eq!(idle["requests"], 0, "{idle}");
+    assert_policy_requires_live_key(&state, &session, &side, boundary.id).await;
     // An unscoped window read takes the rollup for the closed hour and the
     // raw rows around it, for every dimension, on this engine.
     let expected = store.requests().await.unwrap().len() as i64;
@@ -1375,6 +1718,8 @@ async fn backend_contract(backend: Backend) {
         "{analytics}"
     );
 
+    assert_realtime_retention(&store, &side).await;
+    side.close().await;
     store.clear_requests(None).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
 }

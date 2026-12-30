@@ -34,6 +34,78 @@ pub fn install_drivers() {
     LazyLock::force(&SQLX_DRIVERS);
 }
 
+pub(crate) enum PostgresInstanceLock {
+    Acquire,
+    Release,
+}
+
+impl PostgresInstanceLock {
+    pub(crate) async fn execute(
+        self,
+        connection: &mut sqlx::AnyConnection,
+    ) -> Result<bool, sqlx::Error> {
+        match self {
+            Self::Acquire => {
+                // Keep the legacy key for mixed-version deployments. Both
+                // keys stay held on this connection for the entire lock
+                // lifetime, and the legacy key is always acquired first.
+                let legacy = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_catalog.pg_try_advisory_lock(7365704261)",
+                )
+                .fetch_one(&mut *connection)
+                .await?;
+                if !legacy {
+                    return Ok(false);
+                }
+                let current = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_catalog.pg_try_advisory_lock(1397051465, oid::integer) \
+                     FROM pg_catalog.pg_database WHERE datname = current_database()",
+                )
+                .fetch_one(&mut *connection)
+                .await;
+                match current {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        let _ = sqlx::query_scalar::<_, bool>(
+                            "SELECT pg_catalog.pg_advisory_unlock(7365704261)",
+                        )
+                        .fetch_one(&mut *connection)
+                        .await;
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        let _ = sqlx::query_scalar::<_, bool>(
+                            "SELECT pg_catalog.pg_advisory_unlock(7365704261)",
+                        )
+                        .fetch_one(&mut *connection)
+                        .await;
+                        Err(error)
+                    }
+                }
+            }
+            Self::Release => {
+                // Unlock in the reverse order. Attempt the legacy unlock even
+                // when the OID unlock itself reports an error.
+                let current = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_catalog.pg_advisory_unlock(1397051465, oid::integer) \
+                     FROM pg_catalog.pg_database WHERE datname = current_database()",
+                )
+                .fetch_one(&mut *connection)
+                .await;
+                let legacy = sqlx::query_scalar::<_, bool>(
+                    "SELECT pg_catalog.pg_advisory_unlock(7365704261)",
+                )
+                .fetch_one(&mut *connection)
+                .await;
+                match (current, legacy) {
+                    (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+                    (Ok(current), Ok(legacy)) => Ok(current && legacy),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DatabasePool {
     pool: AnyPool,
@@ -83,12 +155,10 @@ impl DatabasePool {
             .map_err(|error| error.to_string())?;
         connection.close_on_drop();
         let acquired = match self.kind {
-            DatabaseKind::Postgres => {
-                sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(7365704261)")
-                    .fetch_one(&mut *connection)
-                    .await
-                    .map_err(|error| error.to_string())?
-            }
+            DatabaseKind::Postgres => PostgresInstanceLock::Acquire
+                .execute(&mut connection)
+                .await
+                .map_err(|error| error.to_string())?,
             DatabaseKind::MySql => {
                 sqlx::query_scalar::<_, i64>(
                     "SELECT GET_LOCK(CONCAT('sepia:', SHA2(DATABASE(), 224)), 0)",

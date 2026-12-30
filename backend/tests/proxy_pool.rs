@@ -7,6 +7,7 @@
 use axum::{Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
+    db_settings::sanitize_error,
     proxy::ProxyRuntime,
     server::{AppState, app},
     updates::ProviderUpdate,
@@ -1861,6 +1862,73 @@ async fn single_key_provider_on_pool(
         .await
         .unwrap();
     (provider.id, plaintext)
+}
+
+#[tokio::test]
+async fn provider_update_distinguishes_missing_pool_from_failed_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pool-lookup.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let endpoint = "https://upstream.invalid";
+    let (id, _) =
+        single_key_provider_on_pool(&store, &KeyStore::testing(), endpoint, Some(pool.id)).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let (client, cookie) = admin(address, &state).await;
+    let update = |binding: Option<i64>| {
+        let mut body = json!({
+            "name": "changed", "protocol": "openai", "endpoint": endpoint,
+            "models": ["upstream-model"], "secret": ""
+        });
+        if let Some(pool_id) = binding {
+            body["proxy_pool_id"] = json!(pool_id);
+        }
+        client
+            .put(format!("http://{address}/api/v1/providers/{id}"))
+            .header("cookie", &cookie)
+            .json(&body)
+            .send()
+    };
+    let missing = update(Some(pool.id + 1)).await.unwrap();
+    assert_eq!(missing.status(), 400);
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["message"],
+        "proxy pool not found"
+    );
+
+    // Break just the pool query while keeping the provider and session readable.
+    let side =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+    sqlx::query("ALTER TABLE proxy_pools RENAME TO unavailable_pools")
+        .execute(&side)
+        .await
+        .unwrap();
+    for binding in [None, Some(pool.id)] {
+        let failed = update(binding).await.unwrap();
+        assert_eq!(failed.status(), 500);
+        let body = failed.json::<Value>().await.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("could not read proxy pool"));
+        assert!(!message.contains("proxy_pools"));
+    }
+    let provider = store.provider(id).await.unwrap();
+    assert_eq!(provider.name, "edge");
+    assert_eq!(provider.proxy_pool_id, Some(pool.id));
+}
+
+#[test]
+fn missing_table_diagnostic_is_not_missing_database() {
+    assert_eq!(
+        sanitize_error("ERROR: relation \"proxy_pools\" does not exist"),
+        "database connection or preflight failed"
+    );
+    assert_eq!(
+        sanitize_error("FATAL: database \"sepia_test\" does not exist"),
+        "target database does not exist"
+    );
 }
 
 #[tokio::test]

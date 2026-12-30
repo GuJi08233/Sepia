@@ -329,7 +329,7 @@ async fn seed_retention_rows(store: &Store, pool: &SqlitePool, endpoint: &str) -
 }
 
 #[tokio::test]
-async fn retention_skips_in_flight_realtime_sessions_until_completion() {
+async fn retention_keeps_realtime_history_until_the_session_end_expires() {
     use sepia_gateway::observability::{RealtimeCounters, RealtimeEvent};
 
     let db = "retention-realtime.db";
@@ -411,8 +411,65 @@ async fn retention_skips_in_flight_realtime_sessions_until_completion() {
         .finish_request(&request, "success", 0, 0, 1)
         .await
         .unwrap();
+    // The request is already old, but its session just ended.
+    assert_eq!(store.prune_requests(1).await.unwrap(), 0);
+    assert_eq!(counts().await, (1, 1, 2));
+    sqlx::query("UPDATE realtime_sessions SET ended_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(store.prune_requests(1).await.unwrap(), 1);
     assert_eq!(counts().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn realtime_retention_bounds_large_sessions_and_rechecks_the_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = "realtime-batches.db";
+    let store = Store::connect(&directory.path().join(db)).await.unwrap();
+    let pool = external_pool(directory.path(), db).await;
+    let events = sepia_gateway::events::Events::new();
+    store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO requests (id, protocol, model, status, created_at)
+         VALUES ('r', 'openai', 'm', 'success', '2000-01-01T00:00:00Z');
+         INSERT INTO realtime_sessions (id, request_id, transport, protocol, model, status, started_at, ended_at)
+         VALUES ('s', 'r', 'websocket', 'openai', 'm', 'success', '2000-01-01T00:00:00Z', '2000-01-02T00:00:00Z');
+         WITH RECURSIVE frames(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM frames WHERE n < 1001)
+         INSERT INTO realtime_events (session_id, sequence, direction, frame_type, created_at)
+         SELECT 's', n, 'client_to_upstream', 'text', '2000-01-01T00:00:00Z' FROM frames;
+         CREATE TRIGGER stop_retention AFTER DELETE ON realtime_events
+         BEGIN
+             UPDATE workspace_settings SET value = '0' WHERE key = 'body_retention_days' AND value = '1';
+         END;",
+    ).execute(&pool).await.unwrap();
+    // Switching to permanent retention must stop both the next frame batch
+    // and the request pass, whose cascade would otherwise delete the rest.
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 1000);
+    let remaining = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM requests), (SELECT COUNT(*) FROM realtime_sessions), (SELECT COUNT(*) FROM realtime_events)",
+        ).fetch_one(&pool).await.unwrap()
+    };
+    assert_eq!(remaining().await, (1, 1, 1));
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    sqlx::raw_sql(
+        "DROP TRIGGER stop_retention;
+         WITH RECURSIVE batch(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 100)
+         INSERT INTO realtime_sessions (id, request_id, transport, protocol, model, status, started_at, ended_at)
+         SELECT 'empty-' || n, 'r', 'websocket', 'openai', 'm', 'failed', '2000-01-01T00:00:00Z', '2000-01-02T00:00:00Z' FROM batch;",
+    ).execute(&pool).await.unwrap();
+    store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 103);
+    assert_eq!(remaining().await, (0, 0, 0));
 }
 
 #[tokio::test]

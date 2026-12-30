@@ -43,6 +43,8 @@ pub enum InstallRefusal {
     /// Another installation of this plugin is running in this process; the
     /// package is checked again once that one has stored its outcome.
     Busy,
+    /// The installed row is being removed and cannot be replaced.
+    Uninstalling,
     /// The installed package or its enabled state changed after review.
     ReviewChanged,
     /// The package does not fit the plugin as installed (a downgrade).
@@ -221,6 +223,9 @@ pub async fn start_install(
         return Err(InstallRefusal::Busy);
     }
     let prepared = match state.store.plugin(&plugin_id).await {
+        Ok(Some(existing)) if existing.status == "uninstalling" => {
+            Err(InstallRefusal::Uninstalling)
+        }
         Ok(existing) if !review.matches(existing.as_ref()) => Err(InstallRefusal::ReviewChanged),
         Ok(existing) => {
             let previous_version = existing.as_ref().map(|record| record.version.clone());

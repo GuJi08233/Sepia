@@ -630,7 +630,7 @@ export const translations = {
   logBodies: ['Include request and response bodies', '记录请求与响应正文', 'リクエストとレスポンスの本文を含める'],
   logBodiesDescription: ['Off by default. Bodies and upstream error messages may contain sensitive data.', '默认关闭。正文和上游错误消息可能包含敏感数据。', 'デフォルトはオフ。本文や上流エラーメッセージには機密情報が含まれる可能性があります。'],
   bodyRetentionDays: ['Request history retention (days)', '请求历史保留（天）', 'リクエスト履歴の保持期間（日）'],
-  bodyRetentionDaysDescription: ['Delete request records, attempts and captured bodies older than this many days. 0 keeps history forever.', '删除超过该天数的请求记录、尝试与已记录正文。0 表示永久保留。', 'この日数より古いリクエスト記録・試行・記録済み本文を削除します。0 で無期限に保持。'],
+  bodyRetentionDaysDescription: ['Delete expired requests, attempts and captured bodies. Realtime sessions and events are kept for this many days after the session ends. 0 keeps history indefinitely with no size limit. Monitor disk space and archive history as needed.', '清理过期的请求、尝试与已记录正文。实时会话及其事件从会话结束时起保留指定天数。设为 0 时永久保留，不限制容量，请监控磁盘空间并按需归档。', '期限を過ぎたリクエスト、試行、記録済み本文を削除します。リアルタイムセッションとイベントは終了後、指定日数だけ保持します。0 で容量制限なく無期限に保持します。ディスクの空き容量を監視し、必要に応じて履歴をアーカイブしてください。'],
   bodyRetentionValidation: ['Retention must be an integer between 0 and 3650 days (0 keeps history forever)', '保留天数须为 0–3650 的整数（0 表示永久保留）', '保持期間は0〜3650日の整数にしてください（0は無期限保持）'],
   smartDefaults: ['Smart defaults', '智能默认值', 'スマートデフォルト'],
   connectTimeout: ['Connect timeout (seconds)', '连接超时（秒）', '接続タイムアウト（秒）'],

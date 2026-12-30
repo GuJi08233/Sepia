@@ -10,7 +10,7 @@
 //! checksums, keystore continuity, privileges and the instance lock through a
 //! raw connection, never runs migrations and never writes a keystore marker.
 
-use crate::database::{DatabaseKind, install_drivers};
+use crate::database::{DatabaseKind, PostgresInstanceLock, install_drivers};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -1090,13 +1090,10 @@ async fn acquire_temporary_lock(
 ) -> Result<(), String> {
     let acquired = match kind {
         DatabaseKind::Sqlite => return Ok(()),
-        DatabaseKind::Postgres => {
-            sqlx::query_scalar::<_, i64>("SELECT (pg_try_advisory_lock(7365704261))::int")
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|error| sanitize_error(&error.to_string()))?
-                == 1
-        }
+        DatabaseKind::Postgres => PostgresInstanceLock::Acquire
+            .execute(connection)
+            .await
+            .map_err(|error| sanitize_error(&error.to_string()))?,
         DatabaseKind::MySql => {
             sqlx::query_scalar::<_, i64>(
                 "SELECT GET_LOCK(CONCAT('sepia:', SHA2(DATABASE(), 224)), 0)",
@@ -1119,13 +1116,10 @@ async fn release_temporary_lock(
 ) -> Result<(), String> {
     let released = match kind {
         DatabaseKind::Sqlite => return Ok(()),
-        DatabaseKind::Postgres => {
-            sqlx::query_scalar::<_, i64>("SELECT (pg_advisory_unlock(7365704261))::int")
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|error| sanitize_error(&error.to_string()))?
-                == 1
-        }
+        DatabaseKind::Postgres => PostgresInstanceLock::Release
+            .execute(connection)
+            .await
+            .map_err(|error| sanitize_error(&error.to_string()))?,
         DatabaseKind::MySql => {
             sqlx::query_scalar::<_, i64>(
                 "SELECT IFNULL(RELEASE_LOCK(CONCAT('sepia:', SHA2(DATABASE(), 224))), 0)",
@@ -1619,9 +1613,10 @@ pub fn sanitize_error(error: &str) -> String {
         || lower.contains("denied")
     {
         "database account lacks the required privileges".into()
-    } else if lower.contains("does not exist")
-        || lower.contains("unknown database")
+    } else if lower.contains("unknown database")
         || lower.contains("no such database")
+        || (lower.contains("database \"") && lower.contains("does not exist"))
+        || (lower.contains("database '") && lower.contains("does not exist"))
     {
         "target database does not exist".into()
     } else if lower.contains("connection refused")

@@ -2568,15 +2568,18 @@ async fn update_provider(
         None => existing.proxy_pool_id,
         Some(value) => value,
     };
-    if let Some(pool_id) = proxy_pool_id
-        && state
-            .store
-            .proxy_pool(pool_id)
-            .await
-            .unwrap_or(None)
-            .is_none()
-    {
-        return error(StatusCode::BAD_REQUEST, "proxy pool not found");
+    if let Some(pool_id) = proxy_pool_id {
+        match state.store.proxy_pool(pool_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return error(StatusCode::BAD_REQUEST, "proxy pool not found"),
+            Err(message) => {
+                let reason = crate::db_settings::sanitize_error(&message);
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("could not read proxy pool ({reason})"),
+                );
+            }
+        }
     }
     let mut endpoint = input.endpoint.trim().to_string();
     let endpoint_saves = if input.mode == "unified" || !input.endpoints.is_empty() {
@@ -3621,9 +3624,20 @@ async fn set_policy(
     Path(id): Path<i64>,
     Json(policy): Json<crate::policy::ClientPolicy>,
 ) -> Response {
+    use crate::policy::ClientPolicyError;
+
     match state.store.set_client_policy(id, &policy).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(err) => {
+            let status = match err {
+                ClientPolicyError::KeyNotFound => StatusCode::NOT_FOUND,
+                ClientPolicyError::Invalid(_) => StatusCode::BAD_REQUEST,
+                ClientPolicyError::Storage(_) | ClientPolicyError::Serialization(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            error(status, err.to_string())
+        }
     }
 }
 async fn model_groups(State(state): State<AppState>) -> Response {
@@ -4365,6 +4379,9 @@ async fn install_plugin(
                 "an installation of this plugin is already running",
             );
         }
+        Err(crate::plugin_install::InstallRefusal::Uninstalling) => {
+            return error(StatusCode::CONFLICT, "plugin is uninstalling");
+        }
         Err(crate::plugin_install::InstallRefusal::Rejected(message)) => {
             return error(StatusCode::BAD_REQUEST, message);
         }
@@ -4427,7 +4444,12 @@ async fn set_plugin_enabled(
             Err(message) => return error(StatusCode::BAD_REQUEST, message),
         }
     } else if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
-        return error(StatusCode::BAD_REQUEST, message);
+        let status = match &message {
+            crate::store::PluginStatusError::NotFound => StatusCode::NOT_FOUND,
+            crate::store::PluginStatusError::Uninstalling => StatusCode::CONFLICT,
+            crate::store::PluginStatusError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return error(status, message.to_string());
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);
@@ -4461,21 +4483,39 @@ async fn set_plugin_config(
     Path(id): Path<String>,
     Json(config): Json<serde_json::Value>,
 ) -> Response {
+    use crate::store::PluginConfigError;
+
     if !config.is_object() {
         return error(StatusCode::BAD_REQUEST, "config must be an object");
     }
-    if let Err(message) = state.store.set_plugin_config(&id, &config).await {
-        return error(StatusCode::BAD_REQUEST, message);
+    match state.store.set_plugin_config(&id, &config).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(err) => {
+            let status = match err {
+                PluginConfigError::NotFound => StatusCode::NOT_FOUND,
+                PluginConfigError::Uninstalling => StatusCode::CONFLICT,
+                PluginConfigError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error(status, err.to_string())
+        }
     }
-    StatusCode::OK.into_response()
 }
 async fn delete_plugin(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Err(message) = state
+    use crate::store::PluginStatusError;
+
+    match state
         .store
         .set_plugin_enabled(&id, false, "uninstalling")
         .await
     {
-        return error(StatusCode::BAD_REQUEST, message);
+        // A previous DELETE may have stopped after marking the row.
+        Ok(()) | Err(PluginStatusError::Uninstalling) => {}
+        Err(message @ PluginStatusError::NotFound) => {
+            return error(StatusCode::NOT_FOUND, message.to_string());
+        }
+        Err(message @ PluginStatusError::Storage(_)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, message.to_string());
+        }
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
         return error(StatusCode::INTERNAL_SERVER_ERROR, message);

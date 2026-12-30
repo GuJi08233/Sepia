@@ -1945,7 +1945,10 @@ impl PluginRuntime {
                 }
                 Err(error) => {
                     eprintln!("plugin {} quarantined: {error}", record.id);
-                    store.set_plugin_enabled(&record.id, false, "error").await?;
+                    store
+                        .set_plugin_enabled(&record.id, false, "error")
+                        .await
+                        .map_err(|error| error.to_string())?;
                 }
             }
         }

@@ -321,6 +321,24 @@ pub struct PluginRecord {
     pub installed_at: String,
     pub updated_at: String,
 }
+#[derive(Debug, thiserror::Error)]
+pub enum PluginConfigError {
+    #[error("plugin not found")]
+    NotFound,
+    #[error("plugin is uninstalling")]
+    Uninstalling,
+    #[error("could not save plugin config")]
+    Storage(#[from] sqlx::Error),
+}
+#[derive(Debug, thiserror::Error)]
+pub enum PluginStatusError {
+    #[error("plugin not found")]
+    NotFound,
+    #[error("plugin is uninstalling")]
+    Uninstalling,
+    #[error("could not update plugin status")]
+    Storage(#[from] sqlx::Error),
+}
 /// A client key or channel whose removal was staged and not yet finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deletion {
@@ -3547,7 +3565,9 @@ impl Store {
                 }
             })?;
         if let Some(policy) = options.policy {
-            Self::set_client_policy_tx(&mut tx, id, policy).await?;
+            Self::set_client_policy_tx(&mut tx, id, policy)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(id)
@@ -3681,7 +3701,9 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         if let Some(policy) = options.policy {
-            Self::set_client_policy_tx(&mut transaction, id, policy).await?;
+            Self::set_client_policy_tx(&mut transaction, id, policy)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         if let Some(enabled) = options.enabled {
             sqlx::query("UPDATE client_keys SET enabled = ? WHERE id = ?")
@@ -4005,7 +4027,7 @@ impl Store {
         if replace {
             // A concurrent enable during validation must not activate an upgrade
             // reviewed as disabled. The replacement inherits record.enabled.
-            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
+            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND status <> 'uninstalling' AND (? OR (sha256 = ? AND enabled = ?))")
                 .bind(&record.name)
                 .bind(&record.version)
                 .bind(&record.status)
@@ -4021,8 +4043,22 @@ impl Store {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
-                return Err("plugin changed during installation, review it again".into());
+            if result.rows_affected() == 0 {
+                if reviewed_sha256.is_some() {
+                    return Err("plugin changed during installation, review it again".into());
+                }
+                let status =
+                    sqlx::query_scalar::<_, String>("SELECT status FROM plugins WHERE id = ?")
+                        .bind(&record.id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                return Err(if status.as_deref() == Some("uninstalling") {
+                    "plugin is uninstalling"
+                } else {
+                    "plugin not found"
+                }
+                .into());
             }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -4065,29 +4101,66 @@ impl Store {
         id: &str,
         enabled: bool,
         status: &str,
-    ) -> Result<(), String> {
-        sqlx::query("UPDATE plugins SET enabled = ?, status = ?, updated_at = ? WHERE id = ?")
-            .bind(enabled)
-            .bind(status)
-            .bind(Utc::now().to_rfc3339())
+    ) -> Result<(), PluginStatusError> {
+        let result = sqlx::query(
+            "UPDATE plugins SET enabled = ?, status = ?, updated_at = ? \
+             WHERE id = ? AND status <> 'uninstalling'",
+        )
+        .bind(enabled)
+        .bind(status)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(PluginStatusError::Storage)?;
+        if result.rows_affected() > 0 {
+            return Ok(());
+        }
+        let current = sqlx::query_scalar::<_, String>("SELECT status FROM plugins WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(PluginStatusError::Storage)?;
+        match current.as_deref() {
+            Some("uninstalling") => Err(PluginStatusError::Uninstalling),
+            Some(_) => Err(PluginStatusError::Storage(sqlx::Error::Protocol(
+                "plugin status update affected no rows".into(),
+            ))),
+            None => Err(PluginStatusError::NotFound),
+        }
     }
-    pub async fn set_plugin_config(&self, id: &str, config: &Value) -> Result<(), String> {
-        sqlx::query("UPDATE plugins SET config = ?, updated_at = ? WHERE id = ?")
-            .bind(serde_json::to_string(config).map_err(|e| e.to_string())?)
-            .bind(Utc::now().to_rfc3339())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+    pub async fn set_plugin_config(
+        &self,
+        id: &str,
+        config: &Value,
+    ) -> Result<(), PluginConfigError> {
+        // Guard the write itself against uninstall. Only diagnose a rejected
+        // write afterwards, so a concurrent delete cannot turn it into success.
+        let result = sqlx::query(
+            "UPDATE plugins SET config = ?, updated_at = ? WHERE id = ? AND status <> 'uninstalling'",
+        )
+        .bind(config.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            return Ok(());
+        }
+        let uninstalling =
+            sqlx::query("SELECT id FROM plugins WHERE id = ? AND status = 'uninstalling'")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if uninstalling.is_some() {
+            Err(PluginConfigError::Uninstalling)
+        } else {
+            Err(PluginConfigError::NotFound)
+        }
     }
     pub async fn delete_plugin(&self, id: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugins WHERE id = ?")
+        // Another DELETE could finish and free the ID for reuse during reload.
+        sqlx::query("DELETE FROM plugins WHERE id = ? AND status = 'uninstalling'")
             .bind(id)
             .execute(&self.pool)
             .await

@@ -638,11 +638,88 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
-    /// Deletes request history older than `days` (attempts and bodies cascade).
-    /// `days == 0` keeps history forever.
+    /// Deletes expired history and returns the number of requests removed.
+    /// Realtime history ages from session end. Zero days keeps everything.
     pub async fn prune_requests(&self, days: u64) -> Result<u64, String> {
+        self.prune_realtime(days, false).await?;
         self.prune_requests_with(days, false).await
     }
+
+    /// Limit frames as well as sessions: cascading even one long audio session
+    /// could otherwise hold the write lock for the entire event history.
+    async fn prune_realtime(&self, mut days: u64, follow_setting: bool) -> Result<u64, String> {
+        const SESSION_BATCH: i64 = 100;
+        const EVENT_BATCH: i64 = 1000;
+        let mut deleted = 0;
+        while days != 0 {
+            let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| e.to_string())?;
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM realtime_sessions
+                 WHERE ended_at < ? AND status NOT IN ('connecting', 'open')
+                 ORDER BY ended_at, id LIMIT ?",
+            )
+            .bind(cutoff)
+            .bind(SESSION_BATCH)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if ids.is_empty() {
+                tx.commit().await.map_err(|e| e.to_string())?;
+                break;
+            }
+
+            let marks = vec!["?"; ids.len()].join(", ");
+            // MySQL supports DELETE LIMIT directly and rejects a LIMIT in an
+            // IN subquery on the target table. SQLite and PostgreSQL use ids.
+            let sql = match self.pool.kind() {
+                DatabaseKind::MySql => {
+                    format!("DELETE FROM realtime_events WHERE session_id IN ({marks}) LIMIT ?")
+                }
+                _ => format!(
+                    "DELETE FROM realtime_events WHERE id IN (SELECT id FROM realtime_events WHERE session_id IN ({marks}) LIMIT ?)"
+                ),
+            };
+            let mut frames = sqlx::query(&sql);
+            for id in &ids {
+                frames = frames.bind(id);
+            }
+            let removed = frames
+                .bind(EVENT_BATCH)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected();
+            deleted += removed;
+            let sql = format!(
+                "DELETE FROM realtime_sessions WHERE id IN ({marks})
+                 AND NOT EXISTS (SELECT 1 FROM realtime_events WHERE session_id = realtime_sessions.id)"
+            );
+            let mut sessions = sqlx::query(&sql);
+            for id in &ids {
+                sessions = sessions.bind(id);
+            }
+            deleted += sessions
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected();
+            tx.commit().await.map_err(|e| e.to_string())?;
+            if ids.len() < SESSION_BATCH as usize && removed < EVENT_BATCH as u64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if follow_setting {
+                days = self.retention_days().await?;
+            }
+        }
+        Ok(deleted)
+    }
+
     /// `follow_setting` re-reads `body_retention_days` between batches: a
     /// sweep that keeps one cutoff for its whole run went on deleting after
     /// the operator had switched the history back to "keep forever"
@@ -694,10 +771,12 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
-        // In-flight parents are kept: deleting one would cascade to its open
-        // realtime session and frames.
+        // Request deletion cascades to sessions. Keep the parent until even
+        // the last session has expired and its frames have been drained.
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, created_at FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') ORDER BY created_at LIMIT 100",
+            "SELECT id, created_at FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing')
+             AND NOT EXISTS (SELECT 1 FROM realtime_sessions WHERE request_id = requests.id)
+             ORDER BY created_at LIMIT 100",
         )
         .bind(cutoff)
         .fetch_all(&mut tx)
@@ -860,7 +939,9 @@ impl Store {
         }
         let _slot = SweepSlot(self.retention_running.clone());
         let days = self.retention_days().await?;
-        let mut deleted = self.prune_requests_with(days, true).await?;
+        let mut deleted = self.prune_realtime(days, true).await?;
+        let request_days = self.retention_days().await?;
+        deleted += self.prune_requests_with(request_days, true).await?;
         // The retention window may have changed during the request batches.
         let audit_days = self.retention_days().await?;
         deleted += self.prune_mcp_audit(audit_days, true).await?;
