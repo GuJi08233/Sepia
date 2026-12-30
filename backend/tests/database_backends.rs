@@ -15,11 +15,13 @@
 //! the environment variable the remote test reports an explicit SKIPPED line
 //! and leaves the backend unexercised, which is visible in `--nocapture` logs.
 
+use chrono::{DateTime, Duration, DurationRound, Utc};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     database::{DatabaseKind, install_drivers},
     observability::NewAttempt,
     plugin::Manifest,
+    replication::{BackfillBatch, BackfillRequest},
     server::AppState,
     store::PluginRecord,
 };
@@ -52,6 +54,19 @@ impl Backend {
             }
             _ => vec!["?".to_string(); count],
         }
+    }
+
+    async fn dirty_hour(&self, side: &sqlx::AnyPool, key: &str) -> bool {
+        let sql = format!(
+            "SELECT 1 FROM usage_hourly_dirty WHERE hour = {}",
+            self.marks(1)[0]
+        );
+        sqlx::query(&sql)
+            .bind(key)
+            .fetch_optional(side)
+            .await
+            .unwrap()
+            .is_some()
     }
 
     /// A second connection to the same database, for rows the gateway's own
@@ -1344,7 +1359,6 @@ async fn backend_contract(backend: Backend) {
     .await
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
-    side.close().await;
     // The key panel's read is scoped to the key's own rows on every engine:
     // the closed hour from the rollup (the id stored as text) and the current
     // hour from the raw rows (the id bound as an integer).
@@ -1375,6 +1389,336 @@ async fn backend_contract(backend: Backend) {
         "{analytics}"
     );
 
+    // A terminal parent may still have a live child. Exercise the same
+    // correlated eligibility check on all three engines.
+    let stream = store
+        .begin_streaming_attempt(NewAttempt {
+            request_id: &history,
+            provider_id: None,
+            provider_key_id: None,
+            model: "scoped-a",
+            status: "streaming",
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 1,
+        })
+        .await
+        .unwrap();
+
+    // The snapshot sees the old row. A replay with the very same id and
+    // timestamp commits after acceptance alongside a new backdated row.
+    let replay = format!(
+        "INSERT INTO requests (id, protocol, model, status, created_at)
+         VALUES ('replayed-history', 'openai', 'm', 'success', {})",
+        marks[0]
+    );
+    sqlx::query(&replay)
+        .bind(two_hours_ago.to_rfc3339())
+        .execute(&side)
+        .await
+        .unwrap();
+    let mut tx = side.begin().await.unwrap();
+    sqlx::query("DELETE FROM requests WHERE id = 'replayed-history'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(&replay)
+        .bind(two_hours_ago.to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (request_id, model, status, created_at)
+         SELECT id, model, 'success', created_at FROM requests WHERE id = 'replayed-history'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO requests (id, protocol, model, status, created_at)
+         VALUES ('late-history', 'openai', 'm', 'success', {})",
+        marks[0]
+    ))
+    .bind(two_hours_ago.to_rfc3339())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let job = sepia_gateway::request_clear::start_clear(&state)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    {
+        let _drain = store
+            .maintenance()
+            .enter(std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(job.snapshot().phase, "done");
+        // Only the original requests without the active stream count.
+        assert_eq!(job.snapshot().deleted_rows, expected as u64 - 1);
+    }
+    let remaining = store.requests().await.unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert!(remaining.iter().any(|row| row.id == "late-history"));
+    assert!(remaining.iter().any(|row| row.id == "replayed-history"));
+    assert_eq!(store.attempts("replayed-history").await.unwrap().len(), 1);
+    assert!(remaining.iter().any(|row| row.id == history));
+    assert_eq!(store.attempts(&history).await.unwrap().len(), 2);
+    store
+        .conclude_attempt(stream, "failed", None, 0, 0, 2)
+        .await
+        .unwrap();
+
     store.clear_requests(None).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
+
+    assert_lowercase_stream_survives_clear(&store, &side, &backend).await;
+    for separator in ['T', 't'] {
+        for abort in [false, true] {
+            assert_offset_replay_between_clear_batches(&store, &side, &backend, separator, abort)
+                .await;
+        }
+    }
+    side.close().await;
+}
+
+fn offset_batch(times: &[String; 2], count: usize) -> BackfillBatch {
+    BackfillBatch {
+        requests: (0..count)
+            .map(|i| BackfillRequest {
+                id: format!("offset-{i}"),
+                client_key_id: None,
+                protocol: "openai".into(),
+                model: "m".into(),
+                route: None,
+                status: "success".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_micros: 0,
+                latency_ms: 1,
+                first_byte_ms: None,
+                created_at: times[i % 2].clone(),
+                client_ip: None,
+                user_agent: None,
+                reasoning_effort: None,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                priced: None,
+                privacy: None,
+            })
+            .collect(),
+        attempts: Vec::new(),
+    }
+}
+
+async fn usage_count(store: &Store, start: DateTime<Utc>, hours: i64) -> i64 {
+    let from = start.to_rfc3339();
+    let to = (start + Duration::hours(hours)).to_rfc3339();
+    store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap()["totals"]["requests"]
+        .as_i64()
+        .unwrap()
+}
+
+async fn assert_lowercase_stream_survives_clear(
+    store: &Store,
+    side: &sqlx::AnyPool,
+    backend: &Backend,
+) {
+    let hour = Utc::now().duration_trunc(Duration::days(1)).unwrap() - Duration::hours(8);
+    let times = [
+        hour.format("%Y-%m-%dt%H:30:00+02:00").to_string(),
+        (hour + Duration::hours(1))
+            .format("%Y-%m-%dT%H:30:00+02:00")
+            .to_string(),
+    ];
+    let batch = offset_batch(&times, 2);
+    assert_eq!(
+        store.accept_backfill(&batch, "replica").await.unwrap(),
+        (2, 0)
+    );
+    let stream = store
+        .begin_streaming_attempt(NewAttempt {
+            request_id: &batch.requests[0].id,
+            provider_id: None,
+            provider_key_id: None,
+            model: "m",
+            status: "streaming",
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 1,
+        })
+        .await
+        .unwrap();
+    let cross_day = || usage_count(store, hour - Duration::hours(4), 13);
+    assert_eq!(usage_count(store, hour, 1).await, 1);
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    assert_eq!(cross_day().await, 2);
+    store.clear_requests(None).await.unwrap();
+    let remaining = store.requests().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, batch.requests[0].id);
+    assert_eq!(remaining[0].created_at, times[0]);
+    assert_eq!(
+        store.attempts(&remaining[0].id).await.unwrap()[0].status,
+        "streaming"
+    );
+
+    let key = hour.format("%Y-%m-%dT%H:00:00Z").to_string();
+    let legacy = key.replace('T', "t");
+    assert!(backend.dirty_hour(side, &key).await);
+    assert!(!backend.dirty_hour(side, &legacy).await);
+    for _ in 0..2 {
+        assert_eq!(cross_day().await, 1);
+    }
+
+    // Simulate a stale aggregate and marker written by the old bucketing
+    // code. Even a single-hour read must find and replace both spellings.
+    let marks = backend.marks(2);
+    sqlx::query(&format!(
+        "UPDATE usage_hourly SET hour = {}, requests = 9 WHERE hour = {}",
+        marks[0], marks[1]
+    ))
+    .bind(&legacy)
+    .bind(&key)
+    .execute(side)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO usage_hourly_dirty (hour) VALUES ({})",
+        marks[0]
+    ))
+    .bind(&legacy)
+    .execute(side)
+    .await
+    .unwrap();
+    assert_eq!(usage_count(store, hour, 1).await, 1);
+    assert!(!backend.dirty_hour(side, &legacy).await);
+    assert_eq!(cross_day().await, 1);
+    store
+        .conclude_attempt(stream, "success", None, 0, 0, 2)
+        .await
+        .unwrap();
+    store.clear_requests(None).await.unwrap();
+}
+
+async fn abort_tail_delete(side: &sqlx::AnyPool, kind: DatabaseKind) {
+    use sqlx::Executor;
+
+    // MySQL requires direct execution for CREATE TRIGGER.
+    let trigger = match kind {
+        DatabaseKind::Sqlite => {
+            "CREATE TRIGGER fail_tail BEFORE DELETE ON requests
+            BEGIN SELECT RAISE(ABORT, 'probe_tail_abort'); END"
+        }
+        DatabaseKind::Postgres => {
+            side.execute(
+                "CREATE OR REPLACE FUNCTION abort_tail() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'probe_tail_abort'; END; $$",
+            )
+            .await
+            .unwrap();
+            "CREATE TRIGGER fail_tail BEFORE DELETE ON requests FOR EACH ROW EXECUTE FUNCTION abort_tail()"
+        }
+        DatabaseKind::MySql => {
+            "CREATE TRIGGER fail_tail BEFORE DELETE ON requests
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'probe_tail_abort'"
+        }
+    };
+    side.execute(trigger).await.unwrap();
+}
+
+async fn assert_offset_replay_between_clear_batches(
+    store: &Store,
+    side: &sqlx::AnyPool,
+    backend: &Backend,
+    separator: char,
+    abort: bool,
+) {
+    use sqlx::Executor;
+
+    let hour = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(3);
+    let hours = [hour, hour + Duration::hours(1)];
+    let format = format!("%Y-%m-%d{separator}%H:30:00+02:00");
+    let times = hours.map(|h| h.format(&format).to_string());
+    let mut batch = offset_batch(&times, 101);
+    let kind = DatabaseKind::from_url(&backend.url()).unwrap();
+    let count = |index: usize| usage_count(store, hours[index], 1);
+    assert_eq!(
+        store.accept_backfill(&batch, "replica").await.unwrap(),
+        (101, 0)
+    );
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    assert_eq!(count(0).await, 51);
+    assert_eq!(count(1).await, 50);
+
+    // Stop polling the clear after the first commit. Whichever row is last,
+    // the other hour is empty and the final delete cannot mark it dirty.
+    let clear = store.clear_requests(None);
+    tokio::pin!(clear);
+    let (tail_id, tail) = loop {
+        tokio::select! {
+            result = &mut clear => panic!("clear ended early: {result:?}"),
+            page = store.requests_page(1, 2, Default::default()) => {
+                if let [row] = page.unwrap().items.as_slice() {
+                    break (row.id.clone(), row.created_at.clone());
+                }
+            }
+        }
+    };
+    let empty = usize::from(tail == times[0]);
+    let key = hours[empty].format("%Y-%m-%dT%H:00:00Z").to_string();
+    assert_eq!(count(empty).await, 0);
+    assert!(!backend.dirty_hour(side, &key).await);
+    batch.requests.retain(|r| r.created_at == times[empty]);
+    batch.requests.truncate(1);
+    assert_eq!(
+        store.accept_backfill(&batch, "replica").await.unwrap(),
+        (1, 0)
+    );
+    if abort {
+        abort_tail_delete(side, kind).await;
+        let error = clear.await.unwrap_err();
+        assert!(error.contains("probe_tail_abort"), "{error}");
+        side.execute(match kind {
+            DatabaseKind::Postgres => "DROP TRIGGER fail_tail ON requests",
+            _ => "DROP TRIGGER fail_tail",
+        })
+        .await
+        .unwrap();
+    } else {
+        clear.await.unwrap();
+    }
+
+    let remaining = store.requests().await.unwrap();
+    assert_eq!(remaining.len(), 1 + usize::from(abort));
+    assert!(
+        remaining
+            .iter()
+            .any(|row| row.id == batch.requests[0].id && row.created_at == times[empty])
+    );
+    assert_eq!(
+        remaining
+            .iter()
+            .any(|row| row.id == tail_id && row.created_at == tail),
+        abort
+    );
+    assert!(backend.dirty_hour(side, &key).await);
+    // The first read repairs the bucket, the second reuses it.
+    for _ in 0..2 {
+        assert_eq!(count(empty).await, 1);
+        assert_eq!(
+            usage_count(store, hour - Duration::hours(22), 24).await,
+            remaining.len() as i64
+        );
+    }
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    assert_eq!(count(empty).await, 1);
+    assert!(!backend.dirty_hour(side, &key).await);
+    store.clear_requests(None).await.unwrap();
 }

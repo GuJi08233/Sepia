@@ -566,6 +566,130 @@ async fn saving_retention_setting_prunes_immediately() {
 }
 
 #[tokio::test]
+async fn clear_keeps_active_request_trees_until_the_next_clear() {
+    use sepia_gateway::observability::{NewAttempt, RealtimeCounters, RealtimeEvent};
+
+    let db = "clear-active.db";
+    let (store, _, directory) = seeded(db, ([127, 0, 0, 1], 8080).into()).await;
+    let pool = external_pool(directory.path(), db).await;
+    let (client, provider): (i64, i64) =
+        sqlx::query_as("SELECT client_keys.id, providers.id FROM client_keys CROSS JOIN providers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let protected = [
+        "pending",
+        "routing",
+        "unknown",
+        "stream",
+        "connecting",
+        "open",
+    ];
+    let terminal = [
+        "success",
+        "failed",
+        "cancelled",
+        "invalid",
+        "denied",
+        "no_route",
+        "quota_denied",
+        "quota",
+        "observability",
+    ];
+    for id in protected.into_iter().chain(terminal) {
+        store
+            .begin_request_with_id(id, client, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        let status = match id {
+            "stream" => "success",
+            "connecting" => "quota",
+            "open" => "observability",
+            _ => id,
+        };
+        store.finish_request(id, status, 0, 0, 1).await.unwrap();
+        store.save_response_body(id, "{}").await.unwrap();
+    }
+    let attempt = store
+        .begin_streaming_attempt(NewAttempt {
+            request_id: "stream",
+            provider_id: Some(provider),
+            provider_key_id: None,
+            model: "m",
+            status: "streaming",
+            error: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 1,
+        })
+        .await
+        .unwrap();
+    for id in ["connecting", "open"] {
+        store
+            .begin_realtime_session(id, id, "websocket", "openai", "m", provider)
+            .await
+            .unwrap();
+    }
+    store.open_realtime_session("open").await.unwrap();
+    let frame = |sequence| RealtimeEvent {
+        session_id: "open",
+        sequence,
+        direction: "client_to_upstream",
+        frame_type: "text",
+        event_type: None,
+        byte_count: 2,
+        payload_preview: None,
+    };
+    store.record_realtime_event(frame(1)).await.unwrap();
+
+    store.clear_requests(None).await.unwrap();
+    assert_eq!(store.requests().await.unwrap().len(), protected.len());
+    for id in protected {
+        assert!(store.request_bodies(id).await.unwrap().is_some());
+    }
+    for id in terminal {
+        assert!(store.request_bodies(id).await.unwrap().is_none());
+    }
+
+    store
+        .conclude_attempt(attempt, "success", None, 0, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(store.attempts("stream").await.unwrap()[0].status, "success");
+    store.record_realtime_event(frame(2)).await.unwrap();
+    store.open_realtime_session("connecting").await.unwrap();
+    for id in ["connecting", "open"] {
+        store
+            .finish_realtime_session(
+                id,
+                "closed",
+                "normal",
+                RealtimeCounters {
+                    client_to_upstream_frames: if id == "open" { 2 } else { 0 },
+                    upstream_to_client_frames: 0,
+                    client_to_upstream_bytes: if id == "open" { 4 } else { 0 },
+                    upstream_to_client_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM realtime_sessions), (SELECT COUNT(*) FROM realtime_events)",
+        ).fetch_one(&pool).await.unwrap()
+    };
+    assert_eq!(counts().await, (2, 2));
+    for id in ["pending", "routing", "unknown"] {
+        store.finish_request(id, "success", 0, 0, 1).await.unwrap();
+    }
+    store.clear_requests(None).await.unwrap();
+    assert!(store.requests().await.unwrap().is_empty());
+    assert!(store.attempts("stream").await.unwrap().is_empty());
+    assert_eq!(counts().await, (0, 0));
+}
+
+#[tokio::test]
 async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("clear-batch.db"))
@@ -593,11 +717,27 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
             .await
             .unwrap();
         store.save_response_body(&id, "{}").await.unwrap();
+        store.finish_request(&id, "success", 0, 0, 1).await.unwrap();
         ids.push(id);
     }
+    let pending = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    let routing = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&routing, "routing", 0, 0, 0)
+        .await
+        .unwrap();
     // The clear runs as a job: the DELETE only starts it and answers at
     // once, even while the batches and their pauses are still to run.
-    let state = AppState::for_testing(store.clone()).await;
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.all_time_cache = Default::default();
+    let cache = state.all_time_cache.clone();
+    let events = state.events.clone();
     let address = serve(app(state)).await;
     let client = reqwest::Client::new();
     let url = |path: &str| format!("http://{address}{path}");
@@ -634,6 +774,8 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         .await
         .unwrap();
     assert_eq!(none, Value::Null);
+    let mut changes = events.subscribe();
+    cache.store("all", json!(250));
     let started = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         client
@@ -667,12 +809,36 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
     // Inference-style inserts while the clear runs must never starve; the
     // job's progress stays readable (the static `/requests/clear` segment
     // wins over the `/requests/{id}` route) until the job ended done.
+    assert!(changes.try_recv().is_err());
+    // Neither a pending row that settles now nor any new completed row
+    // belongs to the snapshot, even when later batches have room.
+    store
+        .finish_request(&pending, "success", 0, 0, 1)
+        .await
+        .unwrap();
     let mut inserted = Vec::new();
+    let mut progress = 0;
     let job = loop {
         let id = store
             .begin_request(key.id, ProviderProtocol::OpenAI, "m")
             .await
             .unwrap();
+        store.save_response_body(&id, "{}").await.unwrap();
+        store
+            .record_attempt(sepia_gateway::observability::NewAttempt {
+                request_id: &id,
+                provider_id: None,
+                provider_key_id: None,
+                model: "m",
+                status: "success",
+                error: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                latency_ms: 1,
+            })
+            .await
+            .unwrap();
+        store.finish_request(&id, "success", 0, 0, 1).await.unwrap();
         inserted.push(id);
         let job: Value = client
             .get(url("/api/v1/requests/clear"))
@@ -683,6 +849,9 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
             .json()
             .await
             .unwrap();
+        let deleted = job["deleted_rows"].as_u64().unwrap();
+        assert!((progress..=250).contains(&deleted));
+        progress = deleted;
         if job["phase"] == "done" {
             break job;
         }
@@ -695,20 +864,24 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         .await
         .unwrap();
     let remaining = store.requests().await.unwrap();
-    // Every pre-existing row is gone; rows created during the clear may
-    // survive (the clear is a point-in-time sweep, not a table lock).
+    assert_eq!(job["deleted_rows"], 250);
+    assert_eq!(remaining.len(), inserted.len() + 2);
+    for id in [&pending, &routing].into_iter().chain(&inserted) {
+        assert!(remaining.iter().any(|record| &record.id == id));
+    }
     for id in &ids {
         assert!(store.request_bodies(id).await.unwrap().is_none());
-        assert!(remaining.iter().all(|record| &record.id != id));
     }
-    assert!(remaining.iter().all(|record| inserted.contains(&record.id)));
-    // The job counted exactly the seeded rows plus whichever inserts a later
-    // batch swept up.
-    let swept_inserts = inserted
-        .iter()
-        .filter(|id| remaining.iter().all(|record| record.id != **id))
-        .count() as u64;
-    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 250 + swept_inserts);
+    for id in &inserted {
+        assert!(store.request_bodies(id).await.unwrap().is_some());
+        assert_eq!(store.attempts(id).await.unwrap().len(), 1);
+    }
+    assert!(cache.stale("all").is_none());
+    assert_eq!(
+        changes.try_recv().unwrap(),
+        sepia_gateway::events::REQUESTS_CHANGED
+    );
+    assert!(changes.try_recv().is_err());
 }
 
 #[tokio::test]

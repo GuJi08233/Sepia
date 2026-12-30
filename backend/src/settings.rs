@@ -249,20 +249,39 @@ pub(crate) fn period_window(
         _ => Err("unsupported analytics period".into()),
     }
 }
-/// Time predicates over one `created_at`-shaped column, with the bound values
-/// in bind order. Both bounds use `CUTOFF_FORMAT` strings (see `PeriodWindow`).
+/// Search both RFC3339 spellings without wrapping the indexed column in
+/// UPPER(). Across midnight either range alone can include rows from the
+/// other spelling outside the window, so check the separator as well.
+pub(crate) fn time_range(column: &str) -> String {
+    format!(
+        "(({column} >= ? AND {column} < ? AND SUBSTR({column}, 11, 1) <> 't')
+          OR ({column} >= ? AND {column} < ? AND SUBSTR({column}, 11, 1) = 't'))"
+    )
+}
+
+/// Bounds for `time_range` in bind order, for timestamps and hour keys alike.
+pub(crate) fn time_bounds(from: String, to: String) -> Vec<String> {
+    let lower_from = from.replace('T', "t");
+    let lower_to = to.replace('T', "t");
+    vec![from, to, lower_from, lower_to]
+}
+
 fn window_predicates(window: &PeriodWindow, column: &str) -> (Vec<String>, Vec<String>) {
-    let mut predicates = Vec::new();
-    let mut binds = Vec::new();
-    if let Some(from) = &window.from {
-        predicates.push(format!("{column} >= ?"));
-        binds.push(from.clone());
+    match (&window.from, &window.to) {
+        (Some(from), Some(to)) => (
+            vec![time_range(column)],
+            time_bounds(from.clone(), to.clone()),
+        ),
+        (Some(from), None) => (
+            vec![format!("REPLACE({column}, 't', 'T') >= ?")],
+            vec![from.clone()],
+        ),
+        (None, Some(to)) => (
+            vec![format!("REPLACE({column}, 't', 'T') < ?")],
+            vec![to.clone()],
+        ),
+        (None, None) => (Vec::new(), Vec::new()),
     }
-    if let Some(to) = &window.to {
-        predicates.push(format!("{column} < ?"));
-        binds.push(to.clone());
-    }
-    (predicates, binds)
 }
 /// `WHERE` clause for a predicate list (empty when unbounded/unfiltered).
 fn where_clause(predicates: &[String]) -> String {
@@ -292,7 +311,7 @@ fn concat_predicates(fixed: &[&str], rest: &[String]) -> Vec<String> {
 /// text; numeric ids MUST bind as integers — SQLite applies column affinity
 /// to the column side only, so a TEXT bind against `client_key_id INTEGER`
 /// would compare `3 = '3'` as false and silently zero every key filter.
-fn bind_strings<'q>(
+pub(crate) fn bind_strings<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
     values: &'q [String],
 ) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
@@ -305,21 +324,20 @@ fn bind_strings<'q>(
     query
 }
 /// Portable hour/day bucket key for an RFC3339 `created_at` TEXT column.
-/// chrono's `to_rfc3339` always starts with `YYYY-MM-DDTHH:MM:SS`, so a
-/// prefix plus a fixed suffix yields EXACTLY the keys `strftime` produced
-/// (`%Y-%m-%dT%H:00:00Z` / `%Y-%m-%dT00:00:00Z`) without any per-driver
-/// date parsing. `||` is concatenation on SQLite and PostgreSQL; MySQL needs
+/// Backfills can use a lowercase `t`. Canonicalize the separator while
+/// keeping the stored hour even for nonzero offsets.
+/// `||` is concatenation on SQLite and PostgreSQL; MySQL needs
 /// `CONCAT` (`||` is logical OR there unless PIPES_AS_CONCAT is set).
 pub(crate) fn bucket_key(kind: DatabaseKind, column: &str, bucket_seconds: i64) -> String {
-    let (prefix_len, suffix) = if bucket_seconds == 3600 {
-        (13, ":00:00Z")
+    let (prefix, suffix) = if bucket_seconds == 3600 {
+        (format!("UPPER(SUBSTR({column}, 1, 13))"), ":00:00Z")
     } else {
-        (10, "T00:00:00Z")
+        (format!("SUBSTR({column}, 1, 10)"), "T00:00:00Z")
     };
     match kind {
-        DatabaseKind::MySql => format!("CONCAT(SUBSTR({column}, 1, {prefix_len}), '{suffix}')"),
+        DatabaseKind::MySql => format!("CONCAT({prefix}, '{suffix}')"),
         DatabaseKind::Sqlite | DatabaseKind::Postgres => {
-            format!("SUBSTR({column}, 1, {prefix_len}) || '{suffix}'")
+            format!("{prefix} || '{suffix}'")
         }
     }
 }
@@ -1031,11 +1049,9 @@ impl Store {
         if sections.previous_totals {
             let previous_totals = match &window.previous {
                 Some((previous_from, previous_to)) => {
-                    let mut previous_predicates = vec![
-                        "r.created_at >= ?".to_string(),
-                        "r.created_at < ?".to_string(),
-                    ];
-                    let mut previous_binds = vec![previous_from.clone(), previous_to.clone()];
+                    let mut previous_predicates = vec![time_range("r.created_at")];
+                    let mut previous_binds =
+                        time_bounds(previous_from.clone(), previous_to.clone());
                     if let Some(key_id) = key_id {
                         previous_predicates.push("r.client_key_id = ?".to_string());
                         previous_binds.push(key_id.to_string());

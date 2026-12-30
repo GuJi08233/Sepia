@@ -3,7 +3,8 @@
 //! scans on a large gateway. A value is served while it is younger than the
 //! TTL; once it is older, the next reader recomputes, and readers arriving
 //! during that recomputation still get the previous value (at most one refresh
-//! old). Writes never invalidate: the staleness bound IS the TTL.
+//! old). Ordinary writes rely on the TTL. A history clear also retires all
+//! outstanding refresh claims so an older read cannot repopulate the cache.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,8 +13,14 @@ use serde_json::Value;
 
 #[derive(Clone)]
 pub struct AllTimeCache {
-    inner: Arc<Mutex<HashMap<String, Cached>>>,
+    inner: Arc<Mutex<CacheState>>,
     ttl: Duration,
+}
+
+#[derive(Default)]
+struct CacheState {
+    generation: u64,
+    entries: HashMap<String, Cached>,
 }
 
 #[derive(Clone)]
@@ -28,12 +35,16 @@ struct Cached {
 pub(crate) struct RefreshGuard<'a> {
     cache: &'a AllTimeCache,
     key: &'a str,
+    generation: u64,
     armed: bool,
 }
 
 impl RefreshGuard<'_> {
     pub(crate) fn store(mut self, value: Value) {
-        self.cache.store(self.key, value);
+        let mut state = self.cache.inner.lock().unwrap();
+        if state.generation == self.generation {
+            state.store(self.key, value);
+        }
         // The store released this claim. A new reader may already own the next one.
         self.armed = false;
     }
@@ -42,7 +53,10 @@ impl RefreshGuard<'_> {
 impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.cache.end_refresh(self.key);
+            let mut state = self.cache.inner.lock().unwrap();
+            if state.generation == self.generation {
+                state.end_refresh(self.key);
+            }
         }
     }
 }
@@ -61,14 +75,20 @@ impl AllTimeCache {
 
     pub fn shared(ttl: Duration) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Default::default(),
             ttl,
         }
     }
 
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.generation += 1;
+        state.entries.clear();
+    }
+
     /// The stored value while it is within the TTL.
     pub fn fresh(&self, key: &str) -> Option<Value> {
-        let entries = self.inner.lock().unwrap();
+        let entries = &self.inner.lock().unwrap().entries;
         entries
             .get(key)
             .filter(|entry| entry.at.elapsed() < self.ttl)
@@ -78,21 +98,40 @@ impl AllTimeCache {
     /// The stored value regardless of age; `None` while the very first read of
     /// the key is still running.
     pub fn stale(&self, key: &str) -> Option<Value> {
-        let entries = self.inner.lock().unwrap();
+        let entries = &self.inner.lock().unwrap().entries;
         entries.get(key).and_then(|entry| entry.value.clone())
     }
 
     pub(crate) fn try_refresh<'a>(&'a self, key: &'a str) -> Option<RefreshGuard<'a>> {
-        self.begin_refresh(key).then(|| RefreshGuard {
+        let mut state = self.inner.lock().unwrap();
+        if !state.begin_refresh(key) {
+            return None;
+        }
+        Some(RefreshGuard {
             cache: self,
             key,
+            generation: state.generation,
             armed: true,
         })
     }
 
     /// Claims the refresh for `key`; `false` when another reader already holds it.
     pub fn begin_refresh(&self, key: &str) -> bool {
-        let mut entries = self.inner.lock().unwrap();
+        self.inner.lock().unwrap().begin_refresh(key)
+    }
+
+    pub fn store(&self, key: &str, value: Value) {
+        self.inner.lock().unwrap().store(key, value);
+    }
+
+    pub fn end_refresh(&self, key: &str) {
+        self.inner.lock().unwrap().end_refresh(key);
+    }
+}
+
+impl CacheState {
+    fn begin_refresh(&mut self, key: &str) -> bool {
+        let entries = &mut self.entries;
         match entries.get_mut(key) {
             Some(entry) if entry.refreshing => false,
             Some(entry) => {
@@ -113,9 +152,8 @@ impl AllTimeCache {
         }
     }
 
-    pub fn store(&self, key: &str, value: Value) {
-        let mut entries = self.inner.lock().unwrap();
-        entries.insert(
+    fn store(&mut self, key: &str, value: Value) {
+        self.entries.insert(
             key.to_string(),
             Cached {
                 value: Some(value),
@@ -126,8 +164,8 @@ impl AllTimeCache {
     }
 
     /// Releases a failed refresh; the previous value is kept.
-    pub fn end_refresh(&self, key: &str) {
-        let mut entries = self.inner.lock().unwrap();
+    fn end_refresh(&mut self, key: &str) {
+        let entries = &mut self.entries;
         if let Some(entry) = entries.get_mut(key) {
             if entry.value.is_some() {
                 entry.refreshing = false;
@@ -179,7 +217,7 @@ mod tests {
         let cache = AllTimeCache::default();
         assert!(cache.begin_refresh("k"));
         cache.end_refresh("k");
-        assert!(!cache.inner.lock().unwrap().contains_key("k"));
+        assert!(!cache.inner.lock().unwrap().entries.contains_key("k"));
         assert!(cache.begin_refresh("k"));
     }
 
@@ -192,6 +230,27 @@ mod tests {
         cache.end_refresh("k");
         assert!(cache.begin_refresh("k"));
         assert_eq!(cache.stale("k"), Some(json!({"requests": 1})));
+    }
+
+    #[test]
+    fn clearing_history_retires_both_completed_and_cancelled_refreshes() {
+        let cache = AllTimeCache::default();
+        cache.store("all", json!(100));
+        let old = cache.try_refresh("all").unwrap();
+        let cancelled = cache.try_refresh("usage").unwrap();
+        cache.invalidate();
+        assert!(cache.stale("all").is_none());
+
+        let current = cache.try_refresh("all").unwrap();
+        let usage = cache.try_refresh("usage").unwrap();
+        old.store(json!(100));
+        drop(cancelled);
+        assert!(cache.stale("all").is_none());
+        assert!(cache.try_refresh("all").is_none());
+        assert!(cache.try_refresh("usage").is_none());
+        current.store(json!(1));
+        usage.store(json!(1));
+        assert_eq!(cache.fresh("all"), Some(json!(1)));
     }
 
     #[test]

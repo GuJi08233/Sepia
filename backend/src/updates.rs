@@ -1,5 +1,7 @@
+use futures_util::TryStreamExt;
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 
 use crate::{ProviderProtocol, Store};
 
@@ -727,34 +729,189 @@ impl Store {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
-    /// Deletes the whole request history (attempts and bodies cascade) under
-    /// the SAME batched write-lock contract as `Store::prune_requests`: a
-    /// single `DELETE FROM requests` over multi-GiB captured bodies holds the
-    /// write lock past sqlx's 5 s busy_timeout and starves every concurrent
-    /// `begin_request` (the 2026-12-06 production incident shape). The
-    /// admin's clear job (`job`) is told the count after every batch; the
-    /// batch size and the pause between batches are part of that contract.
+
+    /// Keep the same short write transactions and pauses as retention. Large
+    /// captured bodies cascade with each request and can otherwise starve writes.
     pub async fn clear_requests(
         &self,
         job: Option<&crate::request_clear::RequestClearJob>,
     ) -> Result<(), String> {
-        loop {
-            let affected =
-                sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .rows_affected();
-            if let Some(job) = job {
-                job.add_deleted(affected);
-            }
-            if affected < 100 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        self.clear_requests_inner(job, || {}).await
+    }
+
+    pub(crate) async fn clear_requests_inner(
+        &self,
+        job: Option<&crate::request_clear::RequestClearJob>,
+        on_boundary: impl FnOnce(),
+    ) -> Result<(), String> {
+        let targets = self.capture_clear_targets(on_boundary).await?;
+        let mut committed = false;
+        let deletion = self
+            .delete_clear_targets(targets, job, &mut committed)
+            .await;
+        if deletion.is_err() && !committed {
+            return deletion;
         }
-        // The usage rollup was built from the rows that are gone.
-        self.reset_usage_rollup().await
+        // A replay can land after any committed batch, even if the next
+        // batch fails. Finish the rollup but keep the original delete error.
+        let rollup = self.reset_usage_rollup_if_empty().await;
+        deletion.and(rollup)
+    }
+
+    async fn delete_clear_targets(
+        &self,
+        targets: ClearTargets,
+        job: Option<&crate::request_clear::RequestClearJob>,
+        committed: &mut bool,
+    ) -> Result<(), String> {
+        if let Some(mut file) = targets.file {
+            file.flush().await.map_err(|_| SPOOL_ERROR)?;
+            file.rewind().await.map_err(|_| SPOOL_ERROR)?;
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            for _ in 0..targets.spilled_batches {
+                line.clear();
+                reader.read_line(&mut line).await.map_err(|_| SPOOL_ERROR)?;
+                let batch: Vec<ClearTarget> =
+                    serde_json::from_str(&line).map_err(|_| SPOOL_ERROR)?;
+                if !line.ends_with('\n') || batch.len() != CLEAR_BATCH {
+                    return Err(SPOOL_ERROR.into());
+                }
+                self.delete_clear_batch(&batch, job).await?;
+                *committed = true;
+                // We only spill full batches with at least one more row to go.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+        if !targets.tail.is_empty() {
+            self.delete_clear_batch(&targets.tail, job).await?;
+        }
+        Ok(())
+    }
+
+    async fn capture_clear_targets(
+        &self,
+        on_boundary: impl FnOnce(),
+    ) -> Result<ClearTargets, String> {
+        // One cursor fixes visibility even for backdated inserts. CASE lets
+        // an in-flight first row establish the snapshot without a full scan.
+        let sql = format!(
+            "SELECT CASE WHEN {CLEARABLE} THEN id END, created_at, row_generation FROM requests"
+        );
+        let mut rows =
+            sqlx::query_as::<_, (Option<String>, String, String)>(&sql).fetch(&self.pool);
+        let mut row = rows.try_next().await.map_err(|e| e.to_string())?;
+        let accepted_at = chrono::Utc::now();
+        on_boundary();
+        let mut targets = ClearTargets::default();
+        while let Some((id, created_at, generation)) = row {
+            if let Some(id) = id
+                && chrono::DateTime::parse_from_rfc3339(&created_at)
+                    .map_err(|_| "invalid request creation time")?
+                    < accepted_at
+            {
+                targets.push((id, created_at, generation)).await?;
+            }
+            row = rows.try_next().await.map_err(|e| e.to_string())?;
+        }
+        Ok(targets)
+    }
+
+    async fn delete_clear_batch(
+        &self,
+        batch: &[ClearTarget],
+        job: Option<&crate::request_clear::RequestClearJob>,
+    ) -> Result<(), String> {
+        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
+
+        // Retention can remove a target and a replica can replay its exact
+        // id and timestamp between batches. Only the original insert qualifies.
+        let targets =
+            vec!["(id = ? AND created_at = ? AND row_generation = ?)"; batch.len()].join(" OR ");
+        let sql = format!("DELETE FROM requests WHERE ({targets}) AND {CLEARABLE}");
+        let mut query = sqlx::query(&sql);
+        let mut hours = BTreeSet::new();
+        for (id, created_at, generation) in batch {
+            query = query.bind(id).bind(created_at).bind(generation);
+            hours.insert(hour_key(
+                hour_of(created_at).ok_or("invalid request creation time")?,
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.pool.kind() != crate::database::DatabaseKind::Sqlite {
+            // Serialize with foreign-key checks on new attempts and sessions.
+            // The subsequent DELETE sees children committed while we waited.
+            let lock_sql = format!("SELECT id FROM requests WHERE {targets} FOR UPDATE");
+            let mut lock = sqlx::query(&lock_sql);
+            for (id, created_at, generation) in batch {
+                lock = lock.bind(id).bind(created_at).bind(generation);
+            }
+            lock.fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
+        }
+        let affected = query
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+        remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if let Some(job) = job {
+            job.add_deleted(affected);
+        }
+        Ok(())
+    }
+}
+
+// A parent can settle before its stream or realtime session. Require a
+// known terminal state and no active children both at admission and at delete.
+const CLEARABLE: &str =
+    "status IN ('success', 'failed', 'cancelled', 'invalid', 'denied', 'no_route', 'quota_denied',
+                'quota', 'observability')
+    AND NOT EXISTS (SELECT 1 FROM attempts a
+                    WHERE a.request_id = requests.id AND a.status = 'streaming')
+    AND NOT EXISTS (SELECT 1 FROM realtime_sessions s
+                    WHERE s.request_id = requests.id AND s.status IN ('connecting', 'open'))";
+const CLEAR_BATCH: usize = 100;
+const SPOOL_ERROR: &str = "could not buffer request history for clearing";
+type ClearTarget = (String, String, String);
+
+/// Keep small clears in memory. Larger ones spill only identifiers and raw
+/// timestamps, in whole batches, to a private file removed on close.
+#[derive(Default)]
+struct ClearTargets {
+    tail: Vec<ClearTarget>,
+    file: Option<tokio::fs::File>,
+    spilled_batches: usize,
+}
+
+impl ClearTargets {
+    async fn push(&mut self, target: ClearTarget) -> Result<(), String> {
+        if self.tail.len() == CLEAR_BATCH {
+            if self.file.is_none() {
+                let file = tokio::task::spawn_blocking(tempfile::tempfile)
+                    .await
+                    .map_err(|_| SPOOL_ERROR)?
+                    .map_err(|_| SPOOL_ERROR)?;
+                self.file = Some(tokio::fs::File::from_std(file));
+            }
+            let mut line = serde_json::to_vec(&self.tail).map_err(|_| SPOOL_ERROR)?;
+            line.push(b'\n');
+            self.file
+                .as_mut()
+                .unwrap()
+                .write_all(&line)
+                .await
+                .map_err(|_| SPOOL_ERROR)?;
+            self.spilled_batches += 1;
+            self.tail.clear();
+        }
+        self.tail.push(target);
+        Ok(())
     }
 }
 

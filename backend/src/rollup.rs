@@ -40,7 +40,7 @@ use crate::Store;
 use crate::database::{DatabaseKind, DatabaseTransaction};
 use crate::settings::{
     BUDGET_DIAGNOSTIC_PREFIX, CUTOFF_FORMAT, NOT_IN_FLIGHT, SERVED_ATTEMPT, SERVED_MODEL,
-    SERVED_PROVIDER, and_clause, bucket_key, int_sum,
+    SERVED_PROVIDER, and_clause, bind_strings, bucket_key, int_sum, time_bounds, time_range,
 };
 
 /// Dimensions in `usage_hourly.dimension`. `total` is the ungrouped
@@ -351,10 +351,28 @@ pub(crate) fn hour_key(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:00:00Z").to_string()
 }
 
-/// The whole hour a request's `created_at` falls in, for the hours a history
-/// rewrite touched.
+// Probe both prefixes of the earliest date. A plain MIN can put 17:00
+// before 16:00 when only the latter has a lowercase separator. Taking
+// MIN(UPPER(created_at)) over all rows would lose the index on every step.
+const FIRST_REQUEST: &str = "
+    SELECT MIN(REPLACE(first_at, 't', 'T')) FROM (
+        SELECT MIN(created_at) AS first_at FROM requests
+        WHERE created_at >= (SELECT UPPER(SUBSTR(MIN(created_at), 1, 11)) FROM requests)
+        UNION ALL
+        SELECT MIN(created_at) FROM requests
+        WHERE created_at >= (SELECT LOWER(SUBSTR(MIN(created_at), 1, 11)) FROM requests)
+    ) AS first_by_separator";
+
+/// Match `bucket_key`'s stored time even when a backfill carries an offset.
+/// The Z in a rollup key is a fixed suffix.
+fn stored_time(created_at: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(created_at)
+        .map(|time| time.naive_local().and_utc())
+        .map_err(|_| format!("corrupt usage rollup bound {created_at}"))
+}
+
 pub(crate) fn hour_of(created_at: &str) -> Option<DateTime<Utc>> {
-    parse_bound(created_at).ok().map(floor_hour)
+    stored_time(created_at).ok().map(floor_hour)
 }
 
 fn hour_of_key(key: &str) -> Result<DateTime<Utc>, String> {
@@ -370,7 +388,7 @@ fn hour_of_key(key: &str) -> Result<DateTime<Utc>, String> {
     if bytes.len() != 20
         || bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !matches!(bytes[10], b'T' | b't')
         || &bytes[13..] != b":00:00Z"
     {
         return Err(corrupt());
@@ -412,7 +430,7 @@ fn parse_bound(value: &str) -> Result<DateTime<Utc>, String> {
         .map_err(|_| format!("corrupt usage rollup bound {value}"))
 }
 
-/// `SUBSTR(column, 1, 13) || ':00:00Z'` in each dialect's concatenation.
+/// The canonical key of the stored hour, including for lowercase backfills.
 fn hour_expr(kind: DatabaseKind, column: &str) -> String {
     bucket_key(kind, column, 3600)
 }
@@ -605,8 +623,9 @@ fn select_body(
         format!(" GROUP BY {}", group_by.join(", "))
     };
     format!(
-        "SELECT {} {source} WHERE r.created_at >= ? AND r.created_at < ?{}{group_by}",
+        "SELECT {} {source} WHERE {}{}{group_by}",
         select.join(", "),
+        time_range("r.created_at"),
         and_clause(&filters),
     )
 }
@@ -625,63 +644,40 @@ fn insert_sql(kind: DatabaseKind, dim: &str) -> String {
     )
 }
 
-/// Re-aggregates `[from, to)` inside `transaction` and remembers the hours of
-/// the range that still hold in-flight requests (`usage_hourly_dirty`), so
-/// whoever rolls an hour — a read or the background task — leaves it marked
-/// for re-aggregation once those requests finish.
-async fn rollup_range(
+/// Replace one hour atomically, keeping it dirty while requests are in flight.
+async fn rollup_hour(
     transaction: &mut DatabaseTransaction<'_>,
     kind: DatabaseKind,
     from: DateTime<Utc>,
-    to: DateTime<Utc>,
 ) -> Result<(), String> {
-    // The hour keys order like time, so `DELETE` compares keys while the
-    // row queries below compare `created_at` against `CUTOFF_FORMAT` bounds
-    // (both callers pass whole hours).
-    let from_key = hour_key(from);
-    let to_key = hour_key(to);
-    let from = bound(from);
-    let to = bound(to);
+    let key = hour_key(from);
+    let legacy = key.replace('T', "t");
+    let times = time_bounds(bound(from), bound(from + Duration::hours(1)));
     for dim in DIMENSIONS {
-        // One DELETE per dimension so it uses the primary key's leading
-        // columns (`dimension, hour`); a `WHERE hour …` alone would scan the
-        // whole rollup on every piece.
-        sqlx::query("DELETE FROM usage_hourly WHERE dimension = ? AND hour >= ? AND hour < ?")
+        // Remove both spellings using the primary key's (dimension, hour)
+        // prefix. The replacement always uses the canonical spelling.
+        sqlx::query("DELETE FROM usage_hourly WHERE dimension = ? AND hour IN (?, ?)")
             .bind(dim)
-            .bind(&from_key)
-            .bind(&to_key)
+            .bind(&key)
+            .bind(&legacy)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
-        sqlx::query(&insert_sql(kind, dim))
-            .bind(dim)
-            .bind(&from)
-            .bind(&to)
+        bind_strings(sqlx::query(&insert_sql(kind, dim)).bind(dim), &times)
             .execute(&mut *transaction)
             .await
             .map_err(|error| error.to_string())?;
     }
-    let open: Vec<String> = sqlx::query(&format!(
-        "SELECT DISTINCT {} AS hour FROM requests r WHERE r.status IN ('pending', 'routing') AND r.created_at >= ? AND r.created_at < ? ORDER BY hour",
-        hour_expr(kind, "r.created_at")
-    ))
-    .bind(&from)
-    .bind(&to)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|error| error.to_string())?
-    .into_iter()
-    .map(|row| row.get::<String, _>("hour"))
-    .collect();
-    // Replace the markers atomically with the aggregates. Only hours
-    // still holding in-flight requests need another refresh after commit.
-    sqlx::query("DELETE FROM usage_hourly_dirty WHERE hour >= ? AND hour < ?")
-        .bind(&from_key)
-        .bind(&to_key)
+    sqlx::query("DELETE FROM usage_hourly_dirty WHERE hour IN (?, ?)")
+        .bind(&key)
+        .bind(&legacy)
         .execute(&mut *transaction)
         .await
         .map_err(|error| error.to_string())?;
-    remember_dirty_hours(transaction, kind, open).await
+    if in_flight(transaction, &times).await? {
+        remember_dirty_hours(transaction, kind, [key]).await?;
+    }
+    Ok(())
 }
 
 /// Marks hours affected by in-flight requests, backfills or history
@@ -707,18 +703,17 @@ pub(crate) async fn remember_dirty_hours(
 
 async fn in_flight(
     transaction: &mut DatabaseTransaction<'_>,
-    from: &str,
-    to: &str,
+    times: &[String],
 ) -> Result<bool, String> {
-    sqlx::query(
-        "SELECT 1 FROM requests WHERE status IN ('pending', 'routing') AND created_at >= ? AND created_at < ? LIMIT 1",
-    )
-    .bind(from)
-    .bind(to)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map(|row| row.is_some())
-    .map_err(|error| error.to_string())
+    let sql = format!(
+        "SELECT 1 FROM requests WHERE status IN ('pending', 'routing') AND {} LIMIT 1",
+        time_range("created_at")
+    );
+    bind_strings(sqlx::query(&sql), times)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
 }
 
 impl Store {
@@ -788,19 +783,21 @@ impl Store {
         if start >= end {
             return Ok((first, first));
         }
-        let coverage_from = hour_key(start);
-        let coverage_to = hour_key(end);
-        let dirty: Vec<String> = sqlx::query(
-            "SELECT hour FROM usage_hourly_dirty WHERE hour >= ? AND hour < ? ORDER BY hour LIMIT 64",
-        )
-        .bind(&coverage_from)
-        .bind(&coverage_to)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(|row| row.get::<String, _>("hour"))
-        .collect();
+        let coverage = time_bounds(hour_key(start), hour_key(end));
+        let hours = time_range("hour");
+        // Old lowercase markers and their canonical counterparts represent
+        // one repair. rollup_hour removes both spellings in the same write.
+        let dirty_sql = format!(
+            "SELECT DISTINCT REPLACE(hour, 't', 'T') AS dirty_hour FROM usage_hourly_dirty
+             WHERE {hours} ORDER BY dirty_hour LIMIT 64"
+        );
+        let dirty: Vec<String> = bind_strings(sqlx::query(&dirty_sql), &coverage)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|row| row.get::<String, _>("dirty_hour"))
+            .collect();
         if dirty.is_empty() {
             return Ok((start, end));
         }
@@ -811,20 +808,15 @@ impl Store {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|error| error.to_string())?;
-            if in_flight(
-                &mut transaction,
-                &bound(start),
-                &bound(start + Duration::hours(1)),
-            )
-            .await?
-            {
+            let times = time_bounds(bound(start), bound(start + Duration::hours(1)));
+            if in_flight(&mut transaction, &times).await? {
                 transaction
                     .rollback()
                     .await
                     .map_err(|error| error.to_string())?;
                 continue;
             }
-            rollup_range(&mut transaction, kind, start, start + Duration::hours(1)).await?;
+            rollup_hour(&mut transaction, kind, start).await?;
             transaction
                 .commit()
                 .await
@@ -832,13 +824,11 @@ impl Store {
         }
         // An in-flight hour may already contain newly settled requests.
         // The repair limit can also leave settled hours untouched.
-        let remaining =
-            sqlx::query("SELECT 1 FROM usage_hourly_dirty WHERE hour >= ? AND hour < ? LIMIT 1")
-                .bind(&coverage_from)
-                .bind(&coverage_to)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|error| error.to_string())?;
+        let remaining_sql = format!("SELECT 1 FROM usage_hourly_dirty WHERE {hours} LIMIT 1");
+        let remaining = bind_strings(sqlx::query(&remaining_sql), &coverage)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
         if remaining.is_some() {
             return Ok((first, first));
         }
@@ -855,18 +845,17 @@ impl Store {
     ) -> Result<(), String> {
         let mut cursor = from;
         while cursor < to {
-            let piece = (cursor + Duration::hours(1)).min(to);
             let mut transaction = self
                 .pool
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|error| error.to_string())?;
-            rollup_range(&mut transaction, kind, cursor, piece).await?;
+            rollup_hour(&mut transaction, kind, cursor).await?;
             transaction
                 .commit()
                 .await
                 .map_err(|error| error.to_string())?;
-            cursor = piece;
+            cursor += Duration::hours(1);
         }
         Ok(())
     }
@@ -906,14 +895,12 @@ impl Store {
         };
         let from = match from {
             Some(from) => parse_bound(from)?,
-            None => match sqlx::query_scalar::<_, Option<String>>(
-                "SELECT MIN(created_at) FROM requests",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|error| error.to_string())?
+            None => match sqlx::query_scalar::<_, Option<String>>(FIRST_REQUEST)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?
             {
-                Some(first) => parse_bound(&first)?,
+                Some(first) => stored_time(&first)?,
                 None => return Ok(Vec::new()),
             },
         };
@@ -940,8 +927,7 @@ impl Store {
             (from, from)
         };
         if rolled_from < rolled_to {
-            let from_key = hour_key(rolled_from);
-            let to_key = hour_key(rolled_to);
+            let keys = time_bounds(hour_key(rolled_from), hour_key(rolled_to));
             let placeholders = dimensions
                 .iter()
                 .map(|_| "?")
@@ -966,13 +952,14 @@ impl Store {
                 .map(|_| " AND (dimension != ? OR group_value = ?)")
                 .unwrap_or_default();
             let sql = format!(
-                "SELECT {select} FROM usage_hourly WHERE dimension IN ({placeholders}) AND hour >= ? AND hour < ?{only_group} GROUP BY {group}"
+                "SELECT {select} FROM usage_hourly WHERE dimension IN ({placeholders}) AND {}{only_group} GROUP BY {group}",
+                time_range("hour")
             );
             let mut query = sqlx::query(&sql);
             for dim in dimensions {
                 query = query.bind(dim);
             }
-            let query = query.bind(&from_key).bind(&to_key);
+            let query = bind_strings(query, &keys);
             let query = match group_filter {
                 Some(group) => query.bind(group.dimension).bind(group.id.to_string()),
                 None => query,
@@ -1002,12 +989,11 @@ impl Store {
             if edge_from >= edge_to {
                 continue;
             }
+            let times = time_bounds(bound(edge_from), bound_upper(edge_to));
             for dim in dimensions {
                 let group_filter = group.filter(|group| group.dimension == *dim);
                 let sql = select_body(kind, dim, seconds, false, group_filter);
-                let mut query = sqlx::query(&sql)
-                    .bind(bound(edge_from))
-                    .bind(bound_upper(edge_to));
+                let mut query = bind_strings(sqlx::query(&sql), &times);
                 if let Some(group_filter) = group_filter {
                     query = query.bind(group_filter.id);
                 }
@@ -1045,15 +1031,37 @@ impl Store {
         Ok(merged)
     }
 
-    /// Forgets the rollup: the request rows it was built from are gone.
-    pub(crate) async fn reset_usage_rollup(&self) -> Result<(), String> {
+    /// Keep coverage for surviving requests and account for offset replays.
+    pub(crate) async fn reset_usage_rollup_if_empty(&self) -> Result<(), String> {
         let _serial = self.rollup_lock.lock().await;
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        clear_usage_rollup(&mut transaction).await?;
+        if sqlx::query("SELECT 1 FROM requests LIMIT 1")
+            .fetch_optional(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            clear_usage_rollup(&mut transaction).await?;
+        } else {
+            // A read between batches can repair a deleted hour to zero before
+            // a replica replays it. Backfill marks the UTC hour, so also
+            // mark the stored hour of surviving rows with a nonzero offset.
+            let hour = hour_expr(self.pool.kind(), "created_at");
+            sqlx::query(&format!(
+                "INSERT INTO usage_hourly_dirty (hour)
+                 SELECT DISTINCT {hour} FROM requests
+                 WHERE created_at NOT LIKE '%+00:00' AND created_at NOT LIKE '%-00:00'
+                   AND created_at NOT LIKE '%Z'
+                 ON CONFLICT (hour) DO NOTHING"
+            ))
+            .execute(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+        }
         transaction
             .commit()
             .await
@@ -1074,32 +1082,31 @@ impl Store {
             .map_err(|error| error.to_string())?;
         // Verify the empty prefix under the same write lock as the prune.
         // A relaxed setting can leave requests before the last batch's cutoff.
-        let first_kept = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT MIN(created_at) FROM requests WHERE created_at < ?",
-        )
-        .bind(cutoff.to_rfc3339())
-        .fetch_one(&mut transaction)
-        .await
-        .map_err(|error| error.to_string())?;
+        let first_kept = sqlx::query_scalar::<_, Option<String>>(FIRST_REQUEST)
+            .fetch_one(&mut transaction)
+            .await
+            .map_err(|error| error.to_string())?;
         let boundary = floor_hour(
             first_kept
                 .as_deref()
-                .map(parse_bound)
+                .map(stored_time)
                 .transpose()?
-                .unwrap_or(cutoff),
+                .unwrap_or(cutoff)
+                .min(cutoff),
         );
-        let boundary_key = hour_key(boundary);
+        let prefix = time_bounds(String::new(), hour_key(boundary));
         for table in ["usage_hourly", "usage_hourly_dirty"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE hour < ?"))
-                .bind(&boundary_key)
+            let sql = format!("DELETE FROM {table} WHERE {}", time_range("hour"));
+            bind_strings(sqlx::query(&sql), &prefix)
                 .execute(&mut transaction)
                 .await
                 .map_err(|error| error.to_string())?;
         }
         let history = self.rollup_meta(HISTORY_THROUGH).await?;
         let history_at = history.as_deref().map(hour_of_key).transpose()?;
-        if let Some(start) = history_at.filter(|at| *at <= boundary) {
-            rollup_range(&mut transaction, kind, start, boundary + Duration::hours(1)).await?;
+        // All earlier hours were empty and have already been removed.
+        if history_at.is_some_and(|start| start <= boundary) {
+            rollup_hour(&mut transaction, kind, boundary).await?;
         }
         transaction
             .commit()
@@ -1132,15 +1139,14 @@ impl Store {
             return Ok(true);
         }
         // History below `history_through`.
-        let first =
-            match sqlx::query_scalar::<_, Option<String>>("SELECT MIN(created_at) FROM requests")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                Some(first) => parse_bound(&first).map(floor_hour)?,
-                None => return Ok(false),
-            };
+        let first = match sqlx::query_scalar::<_, Option<String>>(FIRST_REQUEST)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(first) => floor_hour(stored_time(&first)?),
+            None => return Ok(false),
+        };
         // The walk starts at the hour it began: from there the closed hours
         // are rolled forward.
         let first_walk = history_stored.is_none();
@@ -1159,7 +1165,7 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        rollup_range(&mut transaction, kind, from, to).await?;
+        rollup_hour(&mut transaction, kind, from).await?;
         set_meta(&mut transaction, kind, HISTORY_THROUGH, &hour_key(from)).await?;
         if first_walk {
             set_meta(&mut transaction, kind, ROLLED_THROUGH, &hour_key(to)).await?;
@@ -1209,7 +1215,7 @@ impl Store {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|error| error.to_string())?;
-            rollup_range(&mut transaction, kind, *hour, *hour + Duration::hours(1)).await?;
+            rollup_hour(&mut transaction, kind, *hour).await?;
             transaction
                 .commit()
                 .await

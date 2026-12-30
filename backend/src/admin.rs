@@ -4138,10 +4138,14 @@ async fn client_key_enabled(
     }
 }
 async fn clear_requests(State(state): State<AppState>) -> Response {
-    // The rows go in batches off this request; a second call while the clear
-    // runs returns the running job.
-    let job = crate::request_clear::start_clear(&state);
-    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+    match crate::request_clear::start_clear(&state).await {
+        Some(job) => (StatusCode::ACCEPTED, Json(job.snapshot())).into_response(),
+        None => coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "clear_start_failed",
+            "could not start request history clear",
+        ),
+    }
 }
 
 /// `GET /api/v1/requests/clear`: the newest clear job of this process,
@@ -4687,7 +4691,9 @@ async fn publish_mutation(
         // An entry with no console domain (the AI service pool) changes
         // nothing an open console re-reads; an empty list would mean
         // "refresh everything".
-        if !domains.is_empty() {
+        // The clear worker publishes once at completion, including partial failure.
+        let clearing = method == axum::http::Method::DELETE && path == "/requests";
+        if !domains.is_empty() && !clearing {
             state.events.publish(domains);
         }
     }

@@ -439,6 +439,11 @@ impl Store {
     ) -> Result<(), String> {
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE attempts SET status = ?, error = ?, input_tokens = ?, output_tokens = ?, latency_ms = ? WHERE id = ?")
             .bind(status)
             .bind(error)
@@ -446,10 +451,24 @@ impl Store {
             .bind(output_tokens)
             .bind(latency_ms)
             .bind(attempt_id)
-            .execute(&self.pool)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(())
+        // A read after a partial clear may have rolled the terminal parent
+        // while this attempt was streaming. Pending parents already keep
+        // their hour dirty. Attribute the attempt to the parent's bucket.
+        let hour = crate::settings::bucket_key(self.pool.kind(), "r.created_at", 3600);
+        sqlx::query(&format!(
+            "INSERT INTO usage_hourly_dirty (hour)
+             SELECT {hour} FROM attempts a JOIN requests r ON r.id = a.request_id
+             WHERE a.id = ? AND r.status NOT IN ('pending', 'routing')
+             ON CONFLICT (hour) DO NOTHING"
+        ))
+        .bind(attempt_id)
+        .execute(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())
     }
     /// Persists the measured time-to-first-byte as soon as the upstream
     /// headers arrive, so the in-flight card shows real TTFT; the terminal

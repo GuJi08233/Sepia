@@ -1025,6 +1025,239 @@ async fn relaxed_retention_preserves_a_partial_hour_after_switching_to_forever()
 }
 
 #[tokio::test]
+async fn clear_rechecks_identity_and_leaves_late_history_in_a_rolled_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot-clear.db");
+    let (store, pool, hour) = retention_fixture(&path, 201, false, 0).await;
+    let key: i64 = sqlx::query_scalar("SELECT client_key_id FROM requests LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let future = chrono::Utc::now() + chrono::Duration::days(1);
+    backdated(&pool, "future", key, "success", future).await;
+    let clear = store.clear_requests(None);
+    tokio::pin!(clear);
+    tokio::select! {
+        result = &mut clear => panic!("clear ended early: {result:?}"),
+        () = first_batch_committed(&pool) => {}
+    }
+
+    // Pause between batches. Reuse one id with a different time and replay
+    // another with its exact original id and timestamp, including new children.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE id <> 'future' LIMIT 2)
+         RETURNING id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    backdated(
+        &pool,
+        &ids[0],
+        key,
+        "success",
+        hour + chrono::Duration::minutes(1),
+    )
+    .await;
+    let original = hour + chrono::Duration::minutes(2);
+    let replay = &ids[1];
+    backdated(&pool, replay, key, "success", original).await;
+    store.save_response_body(replay, "{}").await.unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (request_id, model, status, created_at)
+         SELECT id, model, 'success', created_at FROM requests WHERE id = ?",
+    )
+    .bind(replay)
+    .execute(&pool)
+    .await
+    .unwrap();
+    backdated(&pool, "late", key, "success", original).await;
+    clear.await.unwrap();
+    assert_rolled_requests(&store, &pool, hour, 1, 3).await;
+    for id in [ids[0].as_str(), replay.as_str(), "late", "future"] {
+        assert!(store.request_record(id).await.unwrap().is_some());
+    }
+    assert_eq!(store.attempts(replay).await.unwrap().len(), 1);
+    assert!(store.request_bodies(replay).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn partial_clear_repairs_the_stored_hour_of_an_offset_timestamp() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("offset-clear.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let hour = (chrono::Utc::now() - chrono::Duration::hours(3))
+        .duration_trunc(chrono::Duration::hours(1))
+        .unwrap();
+    // Keep another request outside the bucket so the clear cannot reset
+    // the entire rollup. The offset row is already present when it is rolled.
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at) VALUES
+         ('offset', 'openai', 'm', 'success', ?), ('keep', 'openai', 'm', 'pending', ?)",
+    )
+    .bind(hour.format("%Y-%m-%dT%H:30:00+02:00").to_string())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
+
+    store.clear_requests(None).await.unwrap();
+    assert!(store.request_record("keep").await.unwrap().is_some());
+    assert_rolled_requests(&store, &pool, hour, 1, 0).await;
+}
+
+#[tokio::test]
+async fn upgrade_repairs_a_lowercase_hour_that_was_rolled_empty_without_a_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lowercase-upgrade.db");
+    let (store, pool, hour) = retention_fixture(&path, 1, false, 0).await;
+    drop(store);
+    // Recreate the old cache miss without changing the coverage watermarks.
+    sqlx::raw_sql(
+        "UPDATE requests SET created_at = REPLACE(created_at, 'T', 't');
+         DELETE FROM usage_hourly;
+         DELETE FROM _sqlx_migrations WHERE version = 57;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::connect(&path).await.unwrap();
+    let from = hour.to_rfc3339();
+    let to = (hour + chrono::Duration::hours(1)).to_rfc3339();
+    let usage = store
+        .usage_series("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(usage["series"][0]["requests"], 1);
+    assert_eq!(
+        usage["series"][0]["time"],
+        hour.format("%Y-%m-%dT%H:00:00Z").to_string()
+    );
+}
+
+#[tokio::test]
+async fn clear_keeps_streams_active_at_either_boundary_in_the_rolled_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("active-clear.db");
+    let (store, pool, hour) = retention_fixture(&path, 102, false, 0).await;
+    sqlx::query(
+        "INSERT INTO attempts (request_id, model, status, created_at)
+         SELECT id, model, 'streaming', created_at FROM requests WHERE id = '0'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clear = store.clear_requests(None);
+    tokio::pin!(clear);
+    tokio::select! {
+        result = &mut clear => panic!("clear ended early: {result:?}"),
+        () = first_batch_committed(&pool) => {}
+    }
+    // The first stream ends after admission. The last target acquires
+    // a stream between batches. Neither parent may be deleted this round.
+    sqlx::query("UPDATE attempts SET status = 'success'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (request_id, model, status, created_at)
+         SELECT id, model, 'streaming', created_at FROM requests WHERE id <> '0'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    clear.await.unwrap();
+    assert_rolled_requests(&store, &pool, hour, 1, 2).await;
+    sqlx::query("UPDATE attempts SET status = 'success'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.clear_requests(None).await.unwrap();
+    assert_rolled_requests(&store, &pool, hour, 1, 0).await;
+}
+
+#[tokio::test]
+async fn partial_clear_refreshes_provider_stats_when_a_retained_stream_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stream-clear.db");
+    let (store, pool, hour) = retention_fixture(&path, 2, false, 0).await;
+    // The attempt starts in a different hour from the already rolled parent.
+    let attempt: i64 = sqlx::query_scalar(
+        "INSERT INTO attempts (request_id, model, status, latency_ms, created_at)
+         VALUES ('0', 'm', 'streaming', 7, ?) RETURNING id",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    store.clear_requests(None).await.unwrap();
+    let from = hour.to_rfc3339();
+    let to = (hour + chrono::Duration::hours(1)).to_rfc3339();
+    let read = || async {
+        store
+            .analytics_for("custom", Some(&from), Some(&to), None)
+            .await
+            .unwrap()
+    };
+    let live = read().await;
+    assert_eq!(live["requests"], 1);
+    assert_eq!(live["by_provider"][0]["successful_attempts"], 0);
+    assert_eq!(live["by_provider"][0]["latency_ms"], 7.0);
+
+    store
+        .conclude_attempt(attempt, "success", None, 0, 0, 42)
+        .await
+        .unwrap();
+    let settled = read().await;
+    assert_eq!(settled["by_provider"][0]["attempts"], 1);
+    assert_eq!(settled["by_provider"][0]["successful_requests"], 1);
+    assert_eq!(settled["by_provider"][0]["successful_attempts"], 1);
+    assert_eq!(settled["by_provider"][0]["latency_ms"], 42.0);
+}
+
+#[tokio::test]
+async fn clear_partial_failure_counts_commits_and_repairs_the_surviving_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("partial-clear.db");
+    let (store, pool, hour) = retention_fixture(&path, 101, false, 0).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_second_batch BEFORE DELETE ON requests
+         WHEN (SELECT COUNT(*) FROM requests) = 1 BEGIN
+            SELECT RAISE(ABORT, 'second batch failed');
+         END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.all_time_cache = Default::default();
+    state.all_time_cache.store("all", json!(101));
+    let mut changes = state.events.subscribe();
+    let job = sepia_gateway::request_clear::start_clear(&state)
+        .await
+        .unwrap();
+    let _drain = store
+        .maintenance()
+        .enter(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let snapshot = job.snapshot();
+    assert_eq!(snapshot.phase, "failed");
+    assert_eq!(snapshot.deleted_rows, 100);
+    assert!(snapshot.error.unwrap().contains("second batch failed"));
+    assert!(state.all_time_cache.stale("all").is_none());
+    assert_eq!(
+        changes.try_recv().unwrap(),
+        sepia_gateway::events::REQUESTS_CHANGED
+    );
+    assert!(changes.try_recv().is_err());
+    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
+}
+
+#[tokio::test]
 async fn retention_and_a_cleared_history_reach_the_rollup() {
     let (base, client, store, path, _directory, _server, _state) = harness().await;
     let cookie = bootstrap_and_login(&client, &base).await;
