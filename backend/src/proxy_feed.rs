@@ -79,24 +79,255 @@ pub fn parse_feed(format: &str, body: &str) -> Result<Feed, String> {
         "v2ray" => Ok(parse_lines(&decode_base64(trimmed)?)),
         "clash" => parse_clash(trimmed),
         "sip008" => parse_sip008(trimmed),
-        _ => {
-            // auto: JSON documents are SIP008, a `proxies:` list is Clash,
-            // otherwise try base64 (v2ray) and fall back to a raw URI list.
-            if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                parse_sip008(trimmed)
-            } else if trimmed.contains("proxies:") {
-                parse_clash(trimmed)
-            } else if let Ok(decoded) = decode_base64(trimmed) {
-                if decoded.contains("://") {
-                    Ok(parse_lines(&decoded))
-                } else {
-                    Ok(parse_lines(trimmed))
+        _ => parse_auto(trimmed),
+    }
+}
+
+fn untrimmed_feed_lines(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().filter(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with(['#', ';'])
+    })
+}
+
+fn feed_lines(body: &str) -> impl Iterator<Item = &str> {
+    untrimmed_feed_lines(body).map(str::trim)
+}
+
+fn has_uri_scheme(line: &str) -> bool {
+    line.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+// A YAML node may have an anchor and a tag in either order.
+fn yaml_node_content(mut value: &str) -> &str {
+    while value.starts_with(['&', '!']) {
+        let Some((_, rest)) = value.split_once(char::is_whitespace) else {
+            return "";
+        };
+        value = rest.trim_start();
+    }
+    value
+}
+
+// The opening quote has been consumed. Only a double-quoted scalar has
+// backslash escapes. Inside single quotes YAML escapes a quote by doubling it.
+fn skip_quoted_scalar(quote: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            ('"', '\\') => {
+                chars.next();
+            }
+            ('\'', '\'') if chars.next_if_eq(&'\'').is_some() => {}
+            _ if ch == quote => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn starts_multiline_scalar(value: &str) -> bool {
+    // A URI list can only contain self-contained rows. If the quote stays
+    // open at the line break, leave all continuations to the YAML parser.
+    let mut chars = value.chars().peekable();
+    if let Some(quote @ ('\'' | '"')) = chars.next() {
+        return !skip_quoted_scalar(quote, &mut chars);
+    }
+    let Some(rest) = value.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    // Only a chomping indicator and an indentation digit may precede a
+    // comment. A fragment label like "#speed: >100Mbps" is still a URI.
+    let flags = rest
+        .split_once('#')
+        .map_or(rest, |(flags, _)| flags)
+        .trim_end();
+    matches!(
+        flags.as_bytes(),
+        [] | [b'+' | b'-' | b'1'..=b'9'] | [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-']
+    )
+}
+
+// A YAML separator precedes whitespace or the end of the line, unlike
+// the colons in URI schemes, ports and IPv6 addresses.
+fn mapping_parts(line: &str) -> Option<(&str, &str)> {
+    line.match_indices(':').find_map(|(i, _)| {
+        let rest = &line[i + 1..];
+        (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .then(|| (&line[..i], rest.trim()))
+    })
+}
+
+fn is_fragment_label(key: &str, value: &str) -> bool {
+    if !key.contains('#') || value.is_empty() {
+        return false;
+    }
+    let content = yaml_node_content(value);
+    // Region labels are text, including punctuation such as "[#1]". The
+    // brackets must balance on this row, before any trailing description.
+    if let Some(label) = content.strip_prefix('[') {
+        let mut depth = 0usize;
+        let mut chars = label.chars().peekable();
+        let mut previous = '[';
+        while let Some(ch) = chars.next() {
+            match ch {
+                // Quotes can start a flow item, but an apostrophe within a
+                // plain label (e.g. O'Hare) is just part of the text.
+                '"' | '\'' if matches!(previous, '[' | ',' | ':') || previous.is_whitespace() => {
+                    if !skip_quoted_scalar(ch, &mut chars) {
+                        return false;
+                    }
                 }
-            } else {
-                Ok(parse_lines(trimmed))
+                '[' => depth += 1,
+                ']' if depth == 0 => return true,
+                ']' => depth -= 1,
+                '{' => return false,
+                // A bracket in a YAML comment cannot close the sequence.
+                '#' if previous.is_whitespace() => return false,
+                _ => {}
+            }
+            previous = ch;
+        }
+        return false;
+    }
+    !content.starts_with(['#', '{']) && !starts_multiline_scalar(content)
+}
+
+// Explicit keys, sequence items and flow nodes can enclose a URL without
+// a mapping separator. A tag or anchor may be on its own line.
+fn is_yaml_indicator(line: &str) -> bool {
+    let node = yaml_node_content(line);
+    matches!(
+        node.split_whitespace().next(),
+        None | Some("---" | "..." | "?" | ":" | "-")
+    ) || node.starts_with(['#', '{', '[', '}', ']'])
+        || starts_multiline_scalar(node)
+}
+
+fn is_nested_metadata<'a>(
+    header: &str,
+    rows: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> bool {
+    // Validate the entire indented block in isolation. YAML handles quoted
+    // keys (including embedded colons) and rejects unfinished collections.
+    let mut block = header.to_owned();
+    while let Some(child) = rows.next_if(|row| row.starts_with(char::is_whitespace)) {
+        let line = child.trim();
+        // parse_lines trims every row, so even a nested URI would be imported.
+        if has_uri_scheme(line) || is_yaml_indicator(line) {
+            return false;
+        }
+        block.push('\n');
+        block.push_str(child);
+    }
+    serde_yaml::from_str::<serde_yaml::Mapping>(&block).is_ok_and(|map| {
+        map.len() == 1
+            && !map.contains_key("proxies")
+            && map.values().all(serde_yaml::Value::is_mapping)
+    })
+}
+
+fn is_uri_list(body: &str) -> bool {
+    if !body.contains("://") {
+        return false;
+    }
+    let mut rows = untrimmed_feed_lines(body).peekable();
+    let mut bare_uri = false;
+    let mut fragment_label = false;
+    let mut nested_metadata = false;
+    let mut placeholder = None;
+    while let Some(row) = rows.next() {
+        let line = row.trim();
+        let uri = has_uri_scheme(line);
+        if !uri && is_yaml_indicator(line) {
+            return false;
+        }
+        // Sequence parents were excluded above. Only a mapping can now
+        // introduce children. Whitespace between ordinary URI rows is padding.
+        let mapping = mapping_parts(line);
+        if mapping.is_some()
+            && rows
+                .peek()
+                .is_some_and(|row| row.starts_with(char::is_whitespace))
+        {
+            if uri || !is_nested_metadata(line, &mut rows) {
+                return false;
+            }
+            nested_metadata = true;
+            continue;
+        }
+
+        // A bare URL is evidence for the list, never an early exit past YAML.
+        match (uri, mapping) {
+            (true, None) => bare_uri = true,
+            (true, Some((key, value))) if is_fragment_label(key, value) => fragment_label = true,
+            (false, Some((_, "[]"))) if placeholder.is_none() => placeholder = Some(line),
+            (false, None) => {} // Let parse_lines count malformed rows.
+            _ => return false,
+        }
+    }
+    // Nested metadata requires a standalone URI. An empty-list placeholder
+    // must repeat an actual fragment, even when another URL is present.
+    (bare_uri || (fragment_label && !nested_metadata))
+        && placeholder.is_none_or(|key| {
+            feed_lines(body).any(|line| {
+                has_uri_scheme(line) && line.split_once('#').is_some_and(|(_, label)| label == key)
+            })
+        })
+}
+
+fn parse_auto(body: &str) -> Result<Feed, String> {
+    const INVALID: &str = "invalid subscription document";
+    let body = body.trim_start_matches('\u{feff}');
+    let first = feed_lines(body).next().unwrap_or_default();
+    let flow = first.starts_with(['{', '[']);
+    if flow {
+        // JSON is also YAML. A valid SIP008 list takes precedence over Clash.
+        if let Ok(value) = serde_json::from_str::<Value>(body) {
+            if value.is_array() || value.get("servers").is_some_and(Value::is_array) {
+                return feed_from_sip008(&value);
+            }
+            if value.get("proxies").is_some_and(Value::is_array) {
+                let document =
+                    serde_json::from_value(value).map_err(|_| "invalid clash subscription")?;
+                return feed_from_clash(document);
+            }
+            return Err(INVALID.into());
+        }
+    } else {
+        // Keep fragments intact and let parse_lines account for malformed rows.
+        if is_uri_list(body) {
+            return Ok(parse_lines(body));
+        }
+        if let Ok(decoded) = decode_base64(body) {
+            let decoded = decoded.trim_start_matches('\u{feff}');
+            if is_uri_list(decoded) {
+                return Ok(parse_lines(decoded));
             }
         }
     }
+
+    let yaml: serde_yaml::Value = serde_yaml::from_str(body).map_err(|_| INVALID)?;
+    if let Some(proxies) = yaml.get("proxies") {
+        if !proxies.is_sequence() {
+            return Err("invalid clash subscription".into());
+        }
+        let document = serde_yaml::from_value(yaml).map_err(|_| "invalid clash subscription")?;
+        return feed_from_clash(document);
+    }
+    if flow || yaml.is_mapping() || yaml.is_sequence() {
+        return Err(INVALID.into());
+    }
+    // No standalone URI was found. Preserve the raw skipped count without
+    // interpreting the contents of a multiline scalar as feed rows.
+    Ok(Feed {
+        skipped: feed_lines(body).count(),
+        ..Feed::default()
+    })
 }
 
 fn decode_base64(value: &str) -> Result<String, String> {
@@ -115,11 +346,7 @@ fn decode_base64(value: &str) -> Result<String, String> {
 fn parse_lines(body: &str) -> Feed {
     let mut feed = Feed::default();
     let mut seen = std::collections::HashSet::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
+    for line in feed_lines(body) {
         match parse_uri(line) {
             Some(node) => {
                 if seen.insert(node.identity()) {
@@ -596,6 +823,10 @@ fn parse_clash(body: &str) -> Result<Feed, String> {
     // and parse errors land in the public `last_error` field — never leak it.
     let document: ClashDocument =
         serde_yaml::from_str(body).map_err(|_| "invalid clash subscription".to_string())?;
+    feed_from_clash(document)
+}
+
+fn feed_from_clash(document: ClashDocument) -> Result<Feed, String> {
     let proxies = document
         .proxies
         .ok_or_else(|| "clash subscription has no proxies list".to_string())?;
@@ -797,15 +1028,14 @@ fn clash_tunnel(kind: &str, host: String, port: i64, proxy: &ClashProxy) -> Opti
 fn parse_sip008(body: &str) -> Result<Feed, String> {
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("invalid SIP008 subscription: {e}"))?;
-    let servers = match &value {
-        Value::Array(items) => items.clone(),
-        Value::Object(map) => map
-            .get("servers")
-            .and_then(Value::as_array)
-            .cloned()
-            .ok_or_else(|| "SIP008 subscription has no servers list".to_string())?,
-        _ => return Err("SIP008 subscription has no servers list".into()),
-    };
+    feed_from_sip008(&value)
+}
+
+fn feed_from_sip008(value: &Value) -> Result<Feed, String> {
+    let servers = value
+        .as_array()
+        .or_else(|| value.get("servers").and_then(Value::as_array))
+        .ok_or_else(|| "SIP008 subscription has no servers list".to_string())?;
     let mut feed = Feed::default();
     let mut seen = std::collections::HashSet::new();
     for server in servers {
@@ -1134,6 +1364,292 @@ mod tests {
             1
         );
         assert_eq!(parse_feed("auto", r#"{"servers":[]}"#).unwrap().skipped, 0);
+    }
+
+    #[test]
+    fn auto_matches_explicit_clash() {
+        for body in [
+            r#"{"proxies":[{"type":"http","server":"a.example","port":80},{"type":"other"}]}"#,
+            "{proxies: [{type: http, server: a.example, port: 80}, {type: other}]}",
+            "note: |\n  http://example.org\nproxies: [{type: http, server: a.example, port: 80}, {type: other}]",
+            "ftp://docs.example: |\n  http://example.org\nproxies: [{type: http, server: a.example, port: 80}, {type: other}]",
+            "# list\r\n'proxies' :\r\n  - {type: http, server: a.example, port: 80}\r\n  - {type: other}\r\n",
+            "---\n\"proxies\" : # list\n  - {type: http, server: a.example, port: 80}\n  - {type: other}",
+        ] {
+            let expected = parse_feed("clash", body).unwrap();
+            assert_eq!((expected.nodes.len(), expected.skipped), (1, 1));
+            assert_eq!(parse_feed("auto", body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn auto_keeps_fragment_url_keys_out_of_clash_nodes() {
+        let expected = parse_feed("raw", "http://real.example:8080").unwrap();
+        for body in [
+            "---\nhttp://docs.example#section:\nproxies: [{type: http, server: real.example, port: 8080}]\n...",
+            "http://docs.example#section: notes\nproxies: [{type: http, server: real.example, port: 8080}]",
+            "http://docs.example#section: &note text\n? proxies\n: [{type: http, server: real.example, port: 8080}]",
+            "---\n{\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}\n...",
+            "{\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}",
+            "&root {\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}",
+            "\u{feff}&root {\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}",
+            "!!map &root\n{\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}",
+            "proxies: [{type: http, server: real.example, port: 8080}]\nnote: &nested {\nhttp://docs.example#section\n}",
+            "proxies: [{type: http, server: real.example, port: 8080}]\n\"note: title\": &nested {\nhttp://docs.example#section\n}",
+            "proxies: [{type: http, server: real.example, port: 8080}]\n'note: title': {\nhttp://docs.example#section\n}",
+        ] {
+            assert_eq!(parse_feed("auto", body).unwrap(), expected);
+            assert_encoded_yaml_imports_no_nodes(body);
+        }
+    }
+
+    #[test]
+    fn auto_ignores_yaml_values_on_fragment_url_keys() {
+        for body in [
+            "\u{feff}http://docs.example#section: {title: intro}\n\"proxies\": []",
+            "http://docs.example#section: [intro]\nproxies: []",
+            "http://docs.example#section: []\nproxies: []",
+            "http://docs.example#section: |-\n\"proxies\": []",
+            "http://docs.example#section: >+\nproxies: []",
+            "http://docs.example#section: &note |-\n\"proxies\": []",
+            "http://docs.example#section: &note text\nproxies: []",
+            "http://docs.example#section: !!str &note >+\nproxies: []",
+            "http://docs.example#section: |2- # empty\nproxies: []",
+            "http://docs.example#section: >+2\nproxies: []",
+        ] {
+            assert_eq!(parse_feed("auto", body).unwrap(), Feed::default());
+            assert_encoded_yaml_imports_no_nodes(body);
+        }
+    }
+
+    #[test]
+    fn auto_ignores_false_keys() {
+        for body in [
+            "http://[2001:db8::1]:8080",
+            "# proxies: []\r\n; proxies: []\r\nhttp://a.example:80#proxies:demo\r\n",
+            "http://a.example:80#speed: >100Mbps",
+            "http://a.example:80#speed: &fast >100Mbps",
+            "http://a.example:80#priority: !important",
+        ] {
+            assert_auto_matches_raw(body, 1, 0);
+        }
+        assert_auto_matches_raw("http://a.example:80#proxies: []\nproxies: []", 1, 1);
+        assert_auto_matches_raw("proxies: []\nhttp://a.example:80#proxies: []", 1, 1);
+    }
+
+    fn assert_auto_matches_raw(body: &str, nodes: usize, skipped: usize) {
+        let raw = parse_feed("raw", body).unwrap();
+        assert_eq!((raw.nodes.len(), raw.skipped), (nodes, skipped));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+        let expected = Ok(raw);
+        assert_eq!(parse_feed("auto", body), expected, "{body:?}");
+        assert_eq!(parse_feed("auto", &encoded), expected, "Base64 {body:?}");
+    }
+
+    #[test]
+    fn auto_keeps_delimited_uri_labels_in_either_order() {
+        for label in [
+            "[HK] 01",
+            "[HK]",
+            "[HK: 01] label",
+            "[#1]",
+            "[[HK]] 01",
+            "[O'Hare] 01",
+            r#"["HK\"[ # {"] 01"#,
+            r#"['HK''['] 01"#,
+            r#"["HK\\"] 01"#,
+            "\"HK\" 01",
+            "'HK' 01",
+        ] {
+            let tagged = format!("http://a.example:80#region: {label}");
+            let bare = "http://b.example:80";
+            assert_auto_matches_raw(&format!("{tagged}\n{bare}"), 2, 0);
+            assert_auto_matches_raw(&format!("{bare}\n{tagged}"), 2, 0);
+        }
+    }
+
+    #[test]
+    fn auto_trims_uri_rows_without_a_yaml_parent_in_either_order() {
+        let first = "http://a.example:80";
+        for second in ["  socks5://b.example:1080", "\tsocks5://b.example:1080"] {
+            assert_auto_matches_raw(&format!("{first}\n{second}"), 2, 0);
+            assert_auto_matches_raw(&format!("{second}\n{first}"), 2, 0);
+        }
+        assert_auto_matches_raw("invalid\n  socks5://b.example:1080", 1, 1);
+    }
+
+    #[test]
+    fn auto_ignores_nested_keys_beside_uri_rows_in_either_order() {
+        for key in ["proxies", "\"proxies\"", "'proxies'", "\"note: title\""] {
+            let nested = format!("other:\n  {key}: []");
+            let uri = "socks5://b.example:1080";
+            assert_auto_matches_raw(&format!("{nested}\n{uri}\ninvalid"), 1, 3);
+            assert_auto_matches_raw(&format!("{uri}\n{nested}\ninvalid"), 1, 3);
+        }
+    }
+
+    #[test]
+    fn auto_keeps_tagged_fragment_labels_in_uri_lists() {
+        for (body, nodes, skipped) in [
+            ("# list\nhttp://a.example:80#speed: &fast >100Mbps", 1, 0),
+            (
+                "# list\r\nhttp://b.example:80#priority: !important\r\n",
+                1,
+                0,
+            ),
+            (
+                "http://a.example:80#speed: &fast >100Mbps\nhttp://b.example:80#priority: !important",
+                2,
+                0,
+            ),
+            (
+                "http://a.example:80#speed: &fast >100Mbps\ninvalid\nhttp://b.example:80#priority: !important",
+                2,
+                1,
+            ),
+        ] {
+            assert_auto_matches_raw(body, nodes, skipped);
+        }
+    }
+
+    fn assert_encoded_yaml_imports_no_nodes(body: &str) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(body);
+        assert!(
+            parse_feed("auto", &encoded).unwrap().nodes.is_empty(),
+            "Base64 {body:?}"
+        );
+    }
+
+    fn assert_auto_rejects_yaml(body: &str, error: &str) {
+        assert_eq!(parse_feed("auto", body).unwrap_err(), error, "{body:?}");
+        assert_encoded_yaml_imports_no_nodes(body);
+    }
+
+    fn assert_auto_skips_scalar(body: &str, skipped: usize) {
+        let feed = parse_feed("auto", body).unwrap();
+        assert_eq!((feed.nodes.len(), feed.skipped), (0, skipped), "{body:?}");
+        assert_encoded_yaml_imports_no_nodes(body);
+    }
+
+    #[test]
+    fn auto_rejects_explicit_yaml_keys_with_a_null_proxies_value() {
+        let url_key = "http://docs.example#section: &note text";
+        for key in ["? proxies", "? \"proxies\"", "?\n  proxies"] {
+            for body in [format!("{url_key}\n{key}"), format!("{key}\n{url_key}")] {
+                assert_auto_rejects_yaml(&body, "invalid clash subscription");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_rejects_bare_urls_in_truncated_flow_collections() {
+        let uri = "http://docs.example#section";
+        for opener in ["- {", "- [", "{", "[", "- &nested {", "- !!seq ["] {
+            for prefix in ["proxies: []\nnotes:\n  ", "notes:\n  ", ""] {
+                let block = format!("{prefix}{opener}");
+                assert_auto_rejects_yaml(
+                    &format!("{block}\n{uri}"),
+                    "invalid subscription document",
+                );
+                let reversed = format!("{uri}\n{block}");
+                if prefix.is_empty() {
+                    // YAML folds the opener into the preceding plain scalar.
+                    assert_auto_skips_scalar(&reversed, 2);
+                } else {
+                    assert_auto_rejects_yaml(&reversed, "invalid subscription document");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_ignores_quoted_brackets_in_multiline_flow_sequences() {
+        for item in [
+            r#""end]""#,
+            "'end]'",
+            r#""end\"]""#,
+            "'end'']'",
+            r#"["end]"]"#,
+        ] {
+            let open = format!("http://docs.example#section: [{item},\nhttp://nested.example#part");
+            assert_auto_rejects_yaml(&format!("{open}]"), "invalid subscription document");
+            assert_auto_rejects_yaml(&open, "invalid subscription document");
+        }
+    }
+
+    #[test]
+    fn auto_skips_uris_inside_multiline_scalars() {
+        assert_auto_skips_scalar("|\n  http://example.org:80", 2);
+        for body in [
+            "\"intro\nhttp://docs.example#section\nend\"",
+            "'intro\nhttp://docs.example#section\nend'",
+            "\"intro\\\"\nhttp://docs.example#section\nend\"",
+            "'intro''\nhttp://docs.example#section\nend'",
+            "!!str &note \"intro\nhttp://docs.example#section\nend\"",
+        ] {
+            assert_auto_skips_scalar(body, 3);
+            assert_auto_rejects_yaml(&body[..body.len() - 1], "invalid subscription document");
+        }
+    }
+
+    #[test]
+    fn auto_rejects_uris_embedded_in_yaml() {
+        for body in [
+            "notes: text\nhttp://docs.example#section",
+            "http://docs.example#section\nnotes: text",
+            "notes:\n  socks5://b.example:1080",
+            "- intro\n  socks5://b.example:1080",
+            "http://docs.example#section: intro\n  socks5://b.example:1080",
+            "http://docs.example#section: [\nhttp://nested.example",
+            "http://docs.example#section: [[title]\nhttp://nested.example",
+            "http://docs.example#section: [ # ]\nhttp://nested.example",
+            "http://docs.example#section: \"intro\nhttp://nested.example\n\"",
+            "http://docs.example#section: 'intro\nhttp://nested.example\n'",
+            "proxies: [{type: http, server: real.example, port: 8080}]\n\"note: title\": &nested {\nhttp://docs.example#section",
+            "'note: title': {\nhttp://docs.example#section",
+            "proxies: []\nother:\n  \"note: title\": &nested {\nhttp://docs.example#section",
+            "http://docs.example#section:\nother: []",
+            "---\nhttp://docs.example#section: notes\n...",
+            "ftp://docs.example: |\n  http://example.org:80",
+            "https://docs.example:8080:\r\n  http://example.org:80",
+            "ftp://docs.example#section: >-\n  http://example.org:80",
+            "note: |\n  http://example.org:80\nother:\n  proxies: []",
+            "note: >\n  http://example.org:80\nproxies: [",
+            "- |\n  http://example.org:80",
+        ] {
+            assert_auto_rejects_yaml(body, "invalid subscription document");
+        }
+    }
+
+    #[test]
+    fn auto_keeps_structured_precedence() {
+        for body in [
+            "[{}]",
+            r#"{"servers":[{}],"proxies":[]}"#,
+            r#"{"servers":[],"proxies":"ignored"}"#,
+        ] {
+            assert_eq!(parse_feed("auto", body), parse_feed("sip008", body));
+        }
+        let body =
+            r#"{"servers":null,"proxies":[{"type":"socks5","server":"b.example","port":1080}]}"#;
+        assert_eq!(parse_feed("auto", body), parse_feed("clash", body));
+        assert_eq!(parse_feed("auto", "proxies: []").unwrap(), Feed::default());
+        for body in [
+            r#"{"nested":{"proxies":[]}}"#,
+            r#"{"servers":{},"proxies":false}"#,
+            "{proxies: [",
+            "[broken",
+            "proxies: [",
+            "proxies: wrong",
+            "proxies: null",
+            "{proxies: [wrong]}",
+        ] {
+            let error = parse_feed("auto", body).unwrap_err();
+            assert!(matches!(
+                error.as_str(),
+                "invalid subscription document" | "invalid clash subscription"
+            ));
+        }
     }
 
     #[test]

@@ -4,6 +4,9 @@ use crate::{
         ChatRequest, ChatResponse, Protocol, SseDecoder, SseEncoder, StreamEvent, encode_request,
         encode_response,
     },
+    upstream_body::{
+        BodyReadError, ERROR_BODY_LIMIT, RESPONSE_LIMIT, read_json_limited, read_limited,
+    },
 };
 use axum::{
     body::Body,
@@ -193,9 +196,11 @@ pub(crate) async fn poll_persistent_response(
                 continue;
             }
             if !response.status().is_success() {
-                return Err("upstream background polling rejected the request");
+                return Err("upstream background polling rejected the request".to_owned());
             }
-            value = read_persistent_json(response).await?;
+            value = read_persistent_json(response)
+                .await
+                .map_err(|error| error.message().to_owned())?;
         }
         Ok(value)
     };
@@ -209,32 +214,68 @@ pub(crate) async fn poll_persistent_response(
             poll.active = false;
             value
         }
-        Ok(Err(message)) => failed(message),
+        Ok(Err(message)) => failed(&message),
         Err(_) => failed("upstream background polling timed out"),
     }
 }
 
-pub(crate) async fn read_persistent_json(
-    mut response: reqwest::Response,
-) -> Result<serde_json::Value, &'static str> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "upstream background response interrupted")?
-    {
-        if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
-            return Err("upstream background response exceeds 16 MiB");
+/// Deterministic limits can fail over once per leg, but never justify a new round.
+#[derive(Debug)]
+pub(crate) enum UpstreamFailure {
+    Limit(&'static str),
+    Other(String),
+}
+
+impl UpstreamFailure {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Limit(message) => message,
+            Self::Other(message) => message,
         }
-        bytes.extend_from_slice(&chunk);
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid upstream background response")?;
+}
+
+impl From<String> for UpstreamFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for UpstreamFailure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+pub(crate) async fn read_upstream_json(
+    response: reqwest::Response,
+) -> Result<serde_json::Value, UpstreamFailure> {
+    read_json_limited(response, RESPONSE_LIMIT)
+        .await
+        .map_err(|error| match error {
+            BodyReadError::TooLarge => UpstreamFailure::Limit("upstream response exceeds 16 MiB"),
+            BodyReadError::Interrupted => "upstream response interrupted".into(),
+            BodyReadError::InvalidJson => "invalid upstream JSON".into(),
+        })
+}
+
+pub(crate) async fn read_persistent_json(
+    response: reqwest::Response,
+) -> Result<serde_json::Value, UpstreamFailure> {
+    let value = read_json_limited(response, RESPONSE_LIMIT)
+        .await
+        .map_err(|error| match error {
+            BodyReadError::TooLarge => {
+                UpstreamFailure::Limit("upstream background response exceeds 16 MiB")
+            }
+            BodyReadError::Interrupted => "upstream background response interrupted".into(),
+            BodyReadError::InvalidJson => "invalid upstream background response".into(),
+        })?;
     if !matches!(
         value["status"].as_str(),
         Some("queued" | "in_progress" | "completed" | "incomplete" | "failed" | "cancelled")
     ) {
-        return Err("unknown upstream background response status");
+        return Err("unknown upstream background response status".into());
     }
     Ok(value)
 }
@@ -359,23 +400,15 @@ pub fn capped_body(body: &str) -> String {
     format!("{}\n…[truncated, {} bytes total]", &body[..end], body.len())
 }
 
-const ERROR_BODY_LIMIT: usize = 16 * 1024;
-
 /// Read only small error replies, and never delay failover indefinitely for logs.
-pub(crate) async fn read_http_error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
-    tokio::time::timeout(std::time::Duration::from_millis(250), async {
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if chunk.len() > ERROR_BODY_LIMIT - body.len() {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Some(body)
-    })
+pub(crate) async fn read_http_error_body(response: reqwest::Response) -> Option<Vec<u8>> {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        read_limited(response, ERROR_BODY_LIMIT),
+    )
     .await
+    .ok()?
     .ok()
-    .flatten()
 }
 
 pub(crate) fn http_attempt_error(
@@ -613,8 +646,9 @@ impl Drop for ResponseGuard {
     }
 }
 
-pub(crate) type StreamFeed =
-    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Vec<StreamEvent>, String>> + Send>>;
+pub(crate) type StreamFeed = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<Vec<StreamEvent>, UpstreamFailure>> + Send>,
+>;
 
 fn text_tool_call(
     text: &str,
@@ -745,6 +779,7 @@ impl From<ChatResponse> for ResponseUsage {
 
 pub(crate) enum StreamPreparationError {
     SubscriptionsUnavailable(&'static str, Option<ResponseUsage>),
+    Limit(&'static str),
     Other(String),
 }
 
@@ -754,26 +789,33 @@ impl From<String> for StreamPreparationError {
     }
 }
 
+impl From<UpstreamFailure> for StreamPreparationError {
+    fn from(error: UpstreamFailure) -> Self {
+        match error {
+            UpstreamFailure::Limit(message) => Self::Limit(message),
+            UpstreamFailure::Other(message) => Self::Other(message),
+        }
+    }
+}
+
 pub(crate) async fn anthropic_replay(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     state: &crate::server::AppState,
     model: &str,
 ) -> Result<StreamFeed, StreamPreparationError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let value = read_json_limited(response, RESPONSE_LIMIT)
         .await
-        .map_err(|error| format!("upstream body error: {error}"))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
-            return Err(StreamPreparationError::Other(
-                "Anthropic fake-stream body exceeds 16 MiB".into(),
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid upstream JSON: {error}"))?;
+        .map_err(|error| match error {
+            BodyReadError::TooLarge => {
+                StreamPreparationError::Limit("Anthropic fake-stream body exceeds 16 MiB")
+            }
+            BodyReadError::Interrupted => {
+                StreamPreparationError::Other("upstream body error".into())
+            }
+            BodyReadError::InvalidJson => {
+                StreamPreparationError::Other("invalid upstream JSON".into())
+            }
+        })?;
     let value = match crate::plugin::rewrite_response(state, model, &value).await {
         Ok(value) => value,
         Err(crate::plugin::HookError::SubscriptionsUnavailable(event)) => {
@@ -784,7 +826,9 @@ pub(crate) async fn anthropic_replay(
                 event, usage,
             ));
         }
-        Err(crate::plugin::HookError::Execution(message)) => return Err(message.into()),
+        Err(crate::plugin::HookError::Execution(message)) => {
+            return Err(StreamPreparationError::Other(message));
+        }
     };
     let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)?;
     let mut events: Vec<_> = decoded
@@ -817,19 +861,67 @@ pub(crate) fn upstream_events(
     protocol: Protocol,
     idle: u64,
 ) -> StreamFeed {
+    upstream_events_with_clock(
+        response,
+        protocol,
+        idle,
+        crate::protocol::STREAM_INPUT_LIMIT,
+        tokio::time::Instant::now,
+    )
+}
+
+fn upstream_events_with_clock(
+    response: reqwest::Response,
+    protocol: Protocol,
+    idle: u64,
+    input_limit: usize,
+    now: impl Fn() -> tokio::time::Instant + Send + Sync + 'static,
+) -> StreamFeed {
+    use crate::protocol::{DecodeError, LIMIT_MESSAGE};
+    use std::time::Duration;
+    let mut decoder = SseDecoder::new(protocol);
+    // Start the clock before the first poll. Neither traffic nor backpressure
+    // can extend this deadline. Wire bytes and decoder input are independent.
+    let deadline = decoder.bounded().then(|| now() + Duration::from_secs(3600));
+    let mut wire_left = decoder.bounded().then_some(input_limit);
+    let wait = move || {
+        let idle = Duration::from_secs(idle);
+        let Some(end) = deadline else { return Ok(idle) };
+        let left = end.saturating_duration_since(now());
+        if left.is_zero() {
+            return Err(UpstreamFailure::Limit("upstream stream lifetime exceeded"));
+        }
+        Ok(idle.min(left))
+    };
     Box::pin(async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
         let mut buffer = crate::stream_capture::FrameBuffer::default();
-        let mut decoder = SseDecoder::new(protocol);
         loop {
-            let next = tokio::time::timeout(std::time::Duration::from_secs(idle), bytes.next())
-                .await.map_err(|_| "upstream stream idle timeout".to_string())?;
-            let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
+            let next = tokio::time::timeout(wait()?, bytes.next()).await;
+            wait()?;
+            let Some(chunk) = next.map_err(|_| "upstream stream idle timeout")? else { break };
+            let chunk = chunk.map_err(|_| "upstream stream error")?;
+            if let Some(left) = &mut wire_left {
+                *left = left.checked_sub(chunk.len()).ok_or(UpstreamFailure::Limit("upstream stream input limit exceeded"))?;
+            }
             let mut remaining = chunk.as_ref();
-            while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
-                let events = decoder.decode(&frame).map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
-                if !events.is_empty() { yield events; }
+            loop {
+                wait()?;
+                let Some(frame) = buffer
+                    .next(&mut remaining)
+                    .map_err(UpstreamFailure::Limit)?
+                else {
+                    break;
+                };
+                let events = decoder.decode_typed(&frame).map_err(|error| match error {
+                    DecodeError::Limit => UpstreamFailure::Limit(LIMIT_MESSAGE),
+                    DecodeError::Other(message) => {
+                        UpstreamFailure::Other(format!("{STREAM_DECODE_PREFIX}{message}"))
+                    }
+                })?;
+                if !events.is_empty() {
+                    yield events;
+                }
             }
         }
     })
@@ -838,7 +930,7 @@ pub(crate) fn upstream_events(
 pub(crate) async fn admit_stream(
     mut feed: StreamFeed,
     retry_empty: bool,
-) -> Result<StreamFeed, String> {
+) -> Result<StreamFeed, UpstreamFailure> {
     use crate::protocol::{ContentBlock, FinishReason};
     use StreamEvent::*;
     // A whitespace-only delta can be indentation. Keep the prefix until the
@@ -868,7 +960,9 @@ pub(crate) async fn admit_stream(
                 Delta(text) | Content(ContentBlock::Text(text)) => {
                     prefix_bytes = prefix_bytes.saturating_add(text.len());
                     if prefix_bytes > PREFIX_LIMIT || prefix.len() >= 256 {
-                        return Err("upstream stream exceeded the pre-output buffer limit".into());
+                        return Err(UpstreamFailure::Limit(
+                            "upstream stream exceeded the pre-output buffer limit",
+                        ));
                     }
                     prefix.push(event);
                 }
@@ -1033,9 +1127,10 @@ pub(crate) fn stream_response(
                         for event in &events { capture.record(event); }
                         yield Ok(encoded);
                     },
-                    Err(error) => { failed = true; failure_reason = Some(error); break; },
+                    Err(error) => { failed = true; failure_reason = Some(error.message().to_owned()); break; },
                 }
         }
+        drop(feed);
         let terminal_start = recorded_events.len();
         let mut terminal_output = String::new();
         if !failed {
@@ -1168,6 +1263,49 @@ pub(crate) fn stream_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_lifetime_includes_backpressure_between_coalesced_frames() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = elapsed.clone();
+        let start = tokio::time::Instant::now();
+        let wire =
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\r\n\r\n".repeat(2);
+        let mut feed = upstream_events_with_clock(
+            Response::new(wire.clone()).into(),
+            Protocol::OpenAIResponses,
+            60,
+            wire.len(),
+            move || start + Duration::from_secs(clock.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            feed.next().await.unwrap().unwrap(),
+            vec![StreamEvent::Delta("x".into())]
+        );
+        elapsed.store(3600, Ordering::Relaxed);
+        assert!(matches!(
+            feed.next().await,
+            Some(Err(UpstreamFailure::Limit(_)))
+        ));
+        assert!(feed.next().await.is_none());
+
+        let feed = upstream_events_with_clock(
+            Response::new(wire.clone()).into(),
+            Protocol::OpenAIResponses,
+            60,
+            wire.len() - 1,
+            tokio::time::Instant::now,
+        );
+        assert!(matches!(
+            admit_stream(feed, true).await,
+            Err(UpstreamFailure::Limit(_))
+        ));
+    }
 
     #[test]
     fn only_exact_gemini_signature_rejections_stop_decode_retries() {

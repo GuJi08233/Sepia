@@ -950,11 +950,28 @@ async fn pool_chat(
         .send()
         .await
         .map_err(|_| "AI service connection failed or timed out".to_string())?;
+    pool_reply(response).await
+}
+
+async fn pool_reply(response: reqwest::Response) -> Result<String, String> {
+    use crate::upstream_body::{
+        BodyReadError, ERROR_BODY_LIMIT, RESPONSE_LIMIT, read_json_limited,
+    };
     let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| format!("AI service returned HTTP {status} with an unreadable body"))?;
+    let limit = if status.is_success() {
+        RESPONSE_LIMIT
+    } else {
+        ERROR_BODY_LIMIT
+    };
+    let body = read_json_limited(response, limit).await.map_err(|error| {
+        if !status.is_success() {
+            format!("AI service returned HTTP {status}")
+        } else if error == BodyReadError::TooLarge {
+            "AI service response exceeds 16 MiB".to_string()
+        } else {
+            format!("AI service returned HTTP {status} with an unreadable body")
+        }
+    })?;
     if !status.is_success() {
         let message = body
             .get("error")
@@ -1674,6 +1691,40 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/ai/pool/{id}/test", post(test_pool_service))
         .route("/ai/routes/generate", post(generate_routes))
+}
+
+#[cfg(test)]
+mod pool_reply_tests {
+    use super::pool_reply;
+
+    #[tokio::test]
+    async fn pool_bounds_success_and_error_details() {
+        let response = |status: u16, body: String| {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into()
+        };
+        let large = " ".repeat(crate::upstream_body::RESPONSE_LIMIT + 1);
+        let error = pool_reply(response(200, large)).await.unwrap_err();
+        assert_eq!(error, "AI service response exceeds 16 MiB");
+        let detail = r#"{"error":{"message":"busy"}}"#;
+        let large = format!(
+            "{detail}{}",
+            " ".repeat(crate::upstream_body::ERROR_BODY_LIMIT)
+        );
+        assert_eq!(
+            pool_reply(response(429, large)).await.unwrap_err(),
+            "AI service returned HTTP 429 Too Many Requests"
+        );
+        assert!(
+            pool_reply(response(429, detail.into()))
+                .await
+                .unwrap_err()
+                .ends_with(": busy")
+        );
+    }
 }
 
 #[cfg(test)]

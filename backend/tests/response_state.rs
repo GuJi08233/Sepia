@@ -20,6 +20,13 @@ async fn serve(router: Router) -> SocketAddr {
     address
 }
 async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::TempDir) {
+    gateway_with_attempts(upstream, None).await
+}
+
+async fn gateway_with_attempts(
+    upstream: Router,
+    attempts: Option<usize>,
+) -> (SocketAddr, Store, String, tempfile::TempDir) {
     let upstream = serve(upstream).await;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("responses.db"))
@@ -72,6 +79,16 @@ async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::Temp
         .await
         .unwrap()
         .plaintext;
+    if let Some(attempts) = attempts {
+        store
+            .set_setting("max_attempts", &json!(attempts))
+            .await
+            .unwrap();
+        store
+            .set_setting("log_bodies", &json!(false))
+            .await
+            .unwrap();
+    }
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
     (address, store, key, directory)
 }
@@ -1720,4 +1737,95 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
         "previous failure"
     );
     assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn over_limit_does_not_restart_round() {
+    let upstream = Router::new().fallback(post(|| async { " ".repeat(16 * 1024 * 1024 + 1) }));
+    let (address, store, access, _directory) = gateway_with_attempts(upstream, Some(0)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(access)
+        .json(&json!({"model":"chat","input":"large","store":true}))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let row = store.requests().await.unwrap().remove(0);
+    assert_eq!(row.status, "failed");
+    assert!(!row.has_body);
+    assert_eq!(
+        (row.input_tokens, row.output_tokens, row.cost_micros),
+        (0, 0, 0)
+    );
+    let attempts = store.attempts(&row.id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|attempt| {
+        attempt.status == "failed"
+            && attempt
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("exceeds 16 MiB"))
+    }));
+    assert_eq!(
+        store.response(1, &row.id).await.unwrap().unwrap().status,
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn decoder_limit_before_and_after_admission() {
+    for admitted in [false, true] {
+        let upstream = Router::new().route("/v1/responses", post(move || async move {
+            use std::fmt::Write;
+            let mut wire = String::new();
+            if admitted {
+                wire.push_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n");
+            }
+            for index in 0..=4096 {
+                writeln!(wire, "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":{index}}}\n").unwrap();
+            }
+            ([("content-type", "text/event-stream")], wire)
+        }));
+        let (address, store, access, _directory) = gateway_with_attempts(upstream, Some(0)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(access)
+            .json(&json!({"model":"chat","input":"many","stream":true,"store":true}))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap();
+        if admitted {
+            assert_eq!(response.status(), 200);
+            let events = response_events(&response.text().await.unwrap());
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["type"] == "response.failed")
+                    .count(),
+                1
+            );
+            assert_eq!(events.last().unwrap()["type"], "response.failed");
+            assert!(!events.iter().any(|e| e["type"] == "response.completed"));
+        } else {
+            assert_eq!(response.status(), 503);
+        }
+        let row = store.requests().await.unwrap().remove(0);
+        assert_eq!(row.status, "failed");
+        let attempts = store.attempts(&row.id).await.unwrap();
+        assert_eq!(attempts.len(), if admitted { 1 } else { 2 });
+        assert!(
+            attempts[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("decode budget")
+        );
+        assert_eq!(
+            store.response(1, &row.id).await.unwrap().unwrap().status,
+            "failed"
+        );
+    }
 }

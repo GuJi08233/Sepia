@@ -55,6 +55,17 @@ async fn failed_first_candidate_fails_over_and_records_attempts() {
         axum::http::StatusCode::SERVICE_UNAVAILABLE
     })))
     .await;
+    assert_non_stream_failover(failed, "retry").await;
+}
+
+#[tokio::test]
+async fn oversized_non_stream_candidate_fails_over() {
+    let failed =
+        serve(Router::new().fallback(post(|| async { " ".repeat(16 * 1024 * 1024 + 1) }))).await;
+    assert_non_stream_failover(failed, "failed").await;
+}
+
+async fn assert_non_stream_failover(failed: SocketAddr, failure_status: &str) {
     let success = serve(Router::new().fallback(post(|| async { axum::Json(json!({"id":"msg_1","model":"upstream-model","content":[{"type":"text","text":"recovered"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}})) }))).await;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("failover.db"))
@@ -115,8 +126,8 @@ async fn failed_first_candidate_fails_over_and_records_attempts() {
     assert_eq!(requests[0].model, "upstream-model");
     let attempts = store.attempts(&requests[0].id).await.unwrap();
     assert_eq!(attempts.len(), 3);
-    assert_eq!(attempts[0].status, "retry");
-    assert_eq!(attempts[1].status, "retry");
+    assert_eq!(attempts[0].status, failure_status);
+    assert_eq!(attempts[1].status, failure_status);
     assert_eq!(attempts[2].status, "success");
 }
 

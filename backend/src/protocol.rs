@@ -1,9 +1,12 @@
 mod anthropic;
+mod decode_budget;
 mod gemini;
 mod model;
 mod openai;
 mod openai_responses;
 
+use decode_budget::DecodeBudget;
+pub(crate) use decode_budget::{DecodeError, LIMIT_MESSAGE, STREAM_INPUT_LIMIT};
 use serde_json::Value;
 
 pub use model::*;
@@ -18,8 +21,7 @@ struct OpenAIState {
 
 #[derive(Default)]
 pub struct AnthropicState {
-    indices: std::collections::HashMap<usize, Option<(String, String)>>,
-    thinking: std::collections::HashMap<usize, (Value, String, String)>,
+    blocks: std::collections::HashMap<usize, anthropic::Block>,
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
@@ -31,9 +33,13 @@ pub struct AnthropicState {
 pub struct ResponsesState {
     calls: std::collections::BTreeMap<usize, openai_responses::FunctionCallState>,
     next_call: usize,
+    // The upstream TextState validates per-segment snapshots. The set keeps
+    // the decode budget bounded for each segment observed during the stream.
     text: openai_responses::TextState,
+    text_segments_seen: std::collections::BTreeSet<(usize, usize)>,
     reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
+    usage_seen: bool,
 }
 
 pub fn openai_tool_choice_for_anthropic(value: &str) -> Result<(ToolChoice, Vec<String>), String> {
@@ -152,6 +158,7 @@ pub fn decode_sse(protocol: Protocol, input: &str) -> Result<Vec<StreamEvent>, S
 #[derive(Default)]
 pub struct SseDecoder {
     protocol: Protocol,
+    budget: DecodeBudget,
     openai: OpenAIState,
     anthropic: AnthropicState,
     responses: ResponsesState,
@@ -168,8 +175,48 @@ impl SseDecoder {
         }
     }
     pub fn decode(&mut self, frame: &str) -> Result<Vec<StreamEvent>, String> {
+        self.decode_typed(frame).map_err(|error| match error {
+            DecodeError::Limit => LIMIT_MESSAGE.to_owned(),
+            DecodeError::Other(message) => message,
+        })
+    }
+
+    pub(crate) fn bounded(&self) -> bool {
+        matches!(
+            self.protocol,
+            Protocol::Anthropic | Protocol::OpenAIResponses
+        )
+    }
+
+    pub(crate) fn decode_typed(&mut self, frame: &str) -> Result<Vec<StreamEvent>, DecodeError> {
+        if self.budget.failed {
+            return Err("upstream SSE decoder already failed".into());
+        }
+        let result = self.decode_blocks(frame);
+        if result.is_err() && self.bounded() {
+            self.budget.failed = true;
+            self.budget.clear_active();
+            self.anthropic = AnthropicState::default();
+            self.responses = ResponsesState::default();
+        }
+        result
+    }
+
+    fn decode_blocks(&mut self, frame: &str) -> Result<Vec<StreamEvent>, DecodeError> {
+        let bounded = self.bounded();
+        if bounded {
+            self.budget.input(frame.len())?;
+            if frame.is_empty() {
+                // FrameBuffer removes the separator even for an empty block.
+                self.budget.frame()?;
+                return Ok(Vec::new());
+            }
+        }
         let mut output = Vec::new();
-        for block in frame.replace("\r\n", "\n").split("\n\n") {
+        for block in frame.replace("\r\n", "\n").split_terminator("\n\n") {
+            if bounded {
+                self.budget.frame()?;
+            }
             let data = block
                 .lines()
                 .filter_map(|line| {
@@ -190,7 +237,9 @@ impl SseDecoder {
             let root = object(&value)?;
             output.extend(match self.protocol {
                 Protocol::OpenAI => openai::decode_sse(root, &mut self.openai)?,
-                Protocol::Anthropic => anthropic::decode_sse(root, &mut self.anthropic)?,
+                Protocol::Anthropic => {
+                    anthropic::decode_sse(root, &mut self.anthropic, &mut self.budget)?
+                }
                 Protocol::Gemini => gemini::decode_sse(
                     value,
                     &mut self.gemini_started,
@@ -198,7 +247,7 @@ impl SseDecoder {
                     &mut self.gemini_next_tool_index,
                 )?,
                 Protocol::OpenAIResponses => {
-                    openai_responses::decode_sse(root, &mut self.responses)?
+                    openai_responses::decode_sse(root, &mut self.responses, &mut self.budget)?
                 }
             });
         }

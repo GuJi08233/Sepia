@@ -1,3 +1,4 @@
+use super::decode_budget::{DecodeBudget, DecodeError, index};
 use super::model::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
@@ -544,12 +545,84 @@ impl Encoder {
         output
     }
 }
-pub fn decode_sse(
+// Chat and Responses can append arguments by index even after ToolCallEnd.
+// Keep the byte count across block stops and replacements until message end.
+#[derive(Default)]
+pub(super) struct Block {
+    arguments: usize,
+    active: Option<ActiveBlock>,
+}
+
+enum ActiveBlock {
+    Text,
+    Tool,
+    Thinking { native: Value, bytes: usize },
+}
+
+impl Block {
+    fn bytes(&self) -> usize {
+        match &self.active {
+            Some(ActiveBlock::Thinking { bytes, .. }) => *bytes,
+            _ => 0,
+        }
+    }
+}
+
+impl super::AnthropicState {
+    fn close_block(
+        &mut self,
+        index: usize,
+        budget: &mut DecodeBudget,
+    ) -> Result<Option<ActiveBlock>, DecodeError> {
+        let Some(block) = self.blocks.get_mut(&index) else {
+            return Ok(None);
+        };
+        let keep = block.arguments != 0;
+        budget.replace(Some(block.bytes()), keep.then_some(0))?;
+        let active = block.active.take();
+        if !keep {
+            self.blocks.remove(&index);
+        }
+        Ok(active)
+    }
+}
+
+// Include keys and per-node storage in the cost of the retained native copy.
+fn native_bytes(value: &Value) -> Result<usize, DecodeError> {
+    let mut bytes = 64usize;
+    match value {
+        Value::Object(map) => {
+            for (name, value) in map {
+                bytes = bytes.checked_add(name.len()).ok_or(DecodeError::Limit)?;
+                bytes = bytes
+                    .checked_add(native_bytes(value)?)
+                    .ok_or(DecodeError::Limit)?;
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                bytes = bytes
+                    .checked_add(native_bytes(value)?)
+                    .ok_or(DecodeError::Limit)?;
+            }
+        }
+        Value::String(text) => bytes = bytes.checked_add(text.len()).ok_or(DecodeError::Limit)?,
+        _ => {}
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::AnthropicState,
-) -> Result<Vec<StreamEvent>, String> {
+    budget: &mut DecodeBudget,
+) -> Result<Vec<StreamEvent>, DecodeError> {
     let mut output = Vec::new();
-    match root.get("type").and_then(Value::as_str) {
+    let kind = root.get("type").and_then(Value::as_str);
+    if state.finished && kind != Some("message_delta") {
+        return Ok(output);
+    }
+    match kind {
         Some("message_start") => {
             let message = root
                 .get("message")
@@ -581,84 +654,119 @@ pub fn decode_sse(
             });
         }
         Some("content_block_start") => {
-            let index = root.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let block = object(root.get("content_block").ok_or("missing content block")?)?;
-            match block.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    state.indices.insert(index, None);
+            let index = index(root.get("index"))?;
+            let value = root.get("content_block").ok_or("missing content block")?;
+            let block = object(value)?;
+            let old = state.blocks.get(&index).map(Block::bytes);
+            let next = match block.get("type").and_then(Value::as_str) {
+                Some("text" | "redacted_thinking") => {
+                    budget.replace(old, Some(0))?;
+                    if block["type"] == "redacted_thinking" {
+                        output.push(StreamEvent::Content(ContentBlock::AnthropicThinking(
+                            value.clone(),
+                        )));
+                    }
+                    ActiveBlock::Text
                 }
                 Some("tool_use") => {
+                    budget.replace(old, Some(0))?;
                     let id = text(block.get("id"))?;
                     let name = text(block.get("name"))?;
-                    state
-                        .indices
-                        .insert(index, Some((id.clone(), name.clone())));
                     output.push(StreamEvent::ToolCallStart { index, id, name });
+                    ActiveBlock::Tool
                 }
                 Some("thinking") => {
-                    let mut native = Value::Object(block.clone());
-                    let thinking = block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let signature = block
-                        .get("signature")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    native["thinking"] = String::new().into();
-                    native["signature"] = String::new().into();
-                    state.thinking.insert(index, (native, thinking, signature));
-                }
-                Some("redacted_thinking") => {
-                    state.indices.insert(index, None);
-                    output.push(StreamEvent::Content(ContentBlock::AnthropicThinking(
-                        Value::Object(block.clone()),
-                    )));
+                    let mut bytes = native_bytes(value)?;
+                    for field in ["thinking", "signature"] {
+                        if !block.contains_key(field) {
+                            bytes = bytes
+                                .checked_add(64 + field.len())
+                                .ok_or(DecodeError::Limit)?;
+                        }
+                    }
+                    budget.item(bytes)?;
+                    budget.replace(old, Some(bytes))?;
+                    let mut native = value.clone();
+                    for field in ["thinking", "signature"] {
+                        if !native[field].is_string() {
+                            native[field] = String::new().into();
+                        }
+                    }
+                    ActiveBlock::Thinking { native, bytes }
                 }
                 _ => {
-                    output.push(StreamEvent::Content(content_block(&Value::Object(
-                        block.clone(),
-                    ))?));
+                    output.push(StreamEvent::Content(content_block(value)?));
+                    state.close_block(index, budget)?;
+                    return Ok(output);
                 }
-            }
+            };
+            state.blocks.entry(index).or_default().active = Some(next);
         }
         Some("content_block_delta") => {
-            let index = root.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = index(root.get("index"))?;
             let delta = object(root.get("delta").ok_or("missing content delta")?)?;
-            if let Some((_, thinking, signature)) = state.thinking.get_mut(&index) {
-                match delta.get("type").and_then(Value::as_str) {
-                    Some("thinking_delta") => thinking.push_str(&text(delta.get("thinking"))?),
-                    Some("signature_delta") => signature.push_str(&text(delta.get("signature"))?),
+            if let Some(ActiveBlock::Thinking { native, bytes }) = state
+                .blocks
+                .get_mut(&index)
+                .and_then(|block| block.active.as_mut())
+            {
+                let field = match delta.get("type").and_then(Value::as_str) {
+                    Some("thinking_delta") => "thinking",
+                    Some("signature_delta") => "signature",
                     _ => return Err("unsupported content delta".into()),
-                }
+                };
+                let part = delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .ok_or("text content is required")?;
+                let Value::String(text) = &mut native[field] else {
+                    return Err("invalid thinking block".into());
+                };
+                let other = bytes
+                    .checked_sub(text.capacity())
+                    .ok_or(DecodeError::Limit)?;
+                budget.append(text, part, other)?;
+                *bytes = other
+                    .checked_add(text.capacity())
+                    .ok_or(DecodeError::Limit)?;
             } else {
                 match delta.get("type").and_then(Value::as_str) {
                     None if delta.get("text").and_then(Value::as_str).is_some() => {
                         output.push(StreamEvent::Delta(text(delta.get("text"))?))
                     }
                     Some("text_delta") => output.push(StreamEvent::Delta(text(delta.get("text"))?)),
-                    Some("input_json_delta") => output.push(StreamEvent::ToolCallDelta {
-                        index,
-                        arguments: text(delta.get("partial_json"))?,
-                    }),
+                    Some("input_json_delta") => {
+                        let part = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .ok_or("text content is required")?;
+                        let block = state.blocks.get(&index);
+                        let size = block
+                            .map_or(0, |block| block.arguments)
+                            .checked_add(part.len())
+                            .ok_or(DecodeError::Limit)?;
+                        budget.item(size)?;
+                        if block.is_none() {
+                            budget.replace(None, Some(0))?;
+                        }
+                        state.blocks.entry(index).or_default().arguments = size;
+                        output.push(StreamEvent::ToolCallDelta {
+                            index,
+                            arguments: part.into(),
+                        });
+                    }
                     _ => return Err("unsupported content delta".into()),
                 }
             }
         }
         Some("content_block_stop") => {
-            let index = root.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if let Some((mut block, thinking, signature)) = state.thinking.remove(&index) {
-                block["thinking"] = thinking.into();
-                block["signature"] = signature.into();
-                output.push(StreamEvent::Content(ContentBlock::AnthropicThinking(block)));
-            } else if state
-                .indices
-                .remove(&index)
-                .is_some_and(|call| call.is_some())
-            {
-                output.push(StreamEvent::ToolCallEnd { index });
+            let index = index(root.get("index"))?;
+            match state.close_block(index, budget)? {
+                Some(ActiveBlock::Thinking { native, .. }) => output.push(StreamEvent::Content(
+                    ContentBlock::AnthropicThinking(native),
+                )),
+                Some(ActiveBlock::Tool) => output.push(StreamEvent::ToolCallEnd { index }),
+                Some(ActiveBlock::Text) | None => {}
             }
         }
         Some("message_delta") => {
@@ -706,10 +814,11 @@ pub fn decode_sse(
                     reasoning_tokens: 0,
                 });
             }
-            if let Some(reason) = root
-                .get("delta")
-                .and_then(|delta| delta.get("stop_reason"))
-                .and_then(Value::as_str)
+            if !state.finished
+                && let Some(reason) = root
+                    .get("delta")
+                    .and_then(|delta| delta.get("stop_reason"))
+                    .and_then(Value::as_str)
             {
                 output.push(StreamEvent::Stop(finish(Some(reason))));
                 state.finished = true;
@@ -724,6 +833,10 @@ pub fn decode_sse(
         Some("ping") => {}
         Some("error") => return Err("upstream stream error".into()),
         _ => return Err("unsupported upstream SSE event".into()),
+    }
+    if state.finished {
+        state.blocks = Default::default();
+        budget.clear_active();
     }
     Ok(output)
 }

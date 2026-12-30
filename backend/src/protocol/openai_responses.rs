@@ -1,3 +1,4 @@
+use super::decode_budget::{DecodeBudget, DecodeError, index};
 use super::model::*;
 use serde_json::{Map, Value, json};
 
@@ -353,23 +354,63 @@ pub(super) struct FunctionCallState {
     // Buffered until the start, then the emitted prefix until a snapshot arrives.
     arguments: String,
     arguments_complete: bool,
+    ended: bool,
+}
+
+fn call_at<'a>(
+    state: &'a mut super::ResponsesState,
+    output_index: usize,
+    budget: &mut DecodeBudget,
+) -> Result<&'a mut FunctionCallState, DecodeError> {
+    use std::collections::btree_map::Entry;
+    Ok(match state.calls.entry(output_index) {
+        Entry::Occupied(call) => call.into_mut(),
+        Entry::Vacant(slot) => {
+            budget.replace(None, Some(0))?;
+            slot.insert(FunctionCallState::default())
+        }
+    })
+}
+
+fn mark_seen<T: Ord>(
+    seen: &mut std::collections::BTreeSet<T>,
+    index: T,
+    budget: &mut DecodeBudget,
+) -> Result<bool, DecodeError> {
+    if seen.contains(&index) {
+        return Ok(false);
+    }
+    budget.replace(None, Some(0))?;
+    Ok(seen.insert(index))
 }
 
 impl FunctionCallState {
-    fn finish_arguments(&mut self, source: &Map<String, Value>, output: &mut Vec<StreamEvent>) {
+    fn take_arguments(&mut self, budget: &mut DecodeBudget) -> Result<String, DecodeError> {
+        budget.resize(self.arguments.capacity(), 0)?;
+        Ok(std::mem::take(&mut self.arguments))
+    }
+
+    fn finish_arguments(
+        &mut self,
+        source: &Map<String, Value>,
+        output: &mut Vec<StreamEvent>,
+        budget: &mut DecodeBudget,
+    ) -> Result<(), DecodeError> {
         let Some(snapshot) = source.get("arguments").and_then(Value::as_str) else {
-            return;
+            return Ok(());
         };
         if self.arguments_complete || snapshot.is_empty() {
-            return;
+            return Ok(());
         }
+        budget.item(snapshot.len())?;
         self.arguments_complete = true;
         let Some(index) = self.index else {
             // Nothing was emitted yet, so the snapshot replaces all buffered deltas.
+            budget.resize(self.arguments.capacity(), snapshot.len())?;
             self.arguments = snapshot.into();
-            return;
+            return Ok(());
         };
-        let prefix = std::mem::take(&mut self.arguments);
+        let prefix = self.take_arguments(budget)?;
         if let Some(suffix) = snapshot.strip_prefix(&prefix)
             && !suffix.is_empty()
         {
@@ -378,6 +419,7 @@ impl FunctionCallState {
                 arguments: suffix.into(),
             });
         }
+        Ok(())
     }
 }
 
@@ -387,10 +429,10 @@ fn terminal(
     reason: FinishReason,
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
-    if state.finished {
-        return Ok(output);
-    }
-    if let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) {
+    if !state.usage_seen
+        && let Some(usage) = response.get("usage").filter(|usage| !usage.is_null())
+    {
+        state.usage_seen = true;
         if !usage.is_object() {
             return Err("usage must be a JSON object".into());
         }
@@ -412,9 +454,14 @@ fn terminal(
             reasoning_tokens,
         });
     }
-    state.finished = true;
-    state.text = TextState::default();
-    output.push(StreamEvent::Stop(reason));
+    if !state.finished {
+        state.finished = true;
+        state.calls = Default::default();
+        state.text = TextState::default();
+        state.text_segments_seen = Default::default();
+        state.reasoning_seen = Default::default();
+        output.push(StreamEvent::Stop(reason));
+    }
     Ok(output)
 }
 
@@ -497,12 +544,18 @@ fn event_index(root: &Map<String, Value>, key: &str) -> Result<usize, String> {
         .map_err(|_| format!("invalid Responses {key}"))
 }
 
-pub fn decode_sse(
+pub(super) fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::ResponsesState,
-) -> Result<Vec<StreamEvent>, String> {
+    budget: &mut DecodeBudget,
+) -> Result<Vec<StreamEvent>, DecodeError> {
     let mut output = Vec::new();
-    match root.get("type").and_then(Value::as_str) {
+    let kind = root.get("type").and_then(Value::as_str);
+    if state.finished && !matches!(kind, Some("response.completed" | "response.incomplete")) {
+        return Ok(output);
+    }
+    let output_index = index(root.get("output_index"))?;
+    match kind {
         Some("response.created") | Some("response.in_progress") => {
             let response = root.get("response").ok_or("missing response")?;
             output.push(StreamEvent::Start {
@@ -549,18 +602,22 @@ pub fn decode_sse(
                 && !state.reasoning_seen.contains(&output_index)
                 && let Some(text) = super::openai::reasoning_item_text(value)
             {
-                state.reasoning_seen.insert(output_index);
+                mark_seen(&mut state.reasoning_seen, output_index, budget)?;
                 output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(text)));
             }
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                let call = state.calls.entry(output_index).or_default();
+                let next = state.next_call;
+                let call = call_at(state, output_index, budget)?;
+                if call.ended {
+                    return Ok(output);
+                }
                 if done {
-                    call.finish_arguments(item, &mut output);
+                    call.finish_arguments(item, &mut output, budget)?;
                 }
                 // A final item can also be the first frame identifying the call.
-                let index = *call.index.get_or_insert_with(|| {
-                    let index = state.next_call;
-                    state.next_call += 1;
+                let started = call.index.is_none();
+                let index = *call.index.get_or_insert(next);
+                if started {
                     output.push(StreamEvent::ToolCallStart {
                         index,
                         id: item
@@ -576,37 +633,44 @@ pub fn decode_sse(
                     });
                     if !call.arguments.is_empty() {
                         let arguments = if call.arguments_complete {
-                            std::mem::take(&mut call.arguments)
+                            call.take_arguments(budget)?
                         } else {
                             call.arguments.clone()
                         };
                         output.push(StreamEvent::ToolCallDelta { index, arguments });
                     }
-                    index
-                });
+                }
                 if done {
+                    if !call.arguments_complete {
+                        call.take_arguments(budget)?;
+                    }
+                    call.arguments_complete = true;
+                    call.ended = true;
                     output.push(StreamEvent::ToolCallEnd { index });
+                }
+                if started {
+                    state.next_call = next.checked_add(1).ok_or(DecodeError::Limit)?;
                 }
             }
         }
-        Some("response.output_text.delta" | "response.output_text.done") if !state.finished => {
-            let index = (
-                event_index(root, "output_index")?,
-                event_index(root, "content_index")?,
-            );
-            if root["type"] == "response.output_text.delta" {
-                state
-                    .text
-                    .delta(index, text(root.get("delta"))?, &mut output)?;
-            } else {
-                state.text.finish(index, root.get("text"), &mut output)?;
+        Some("response.output_text.delta") => {
+            let segment = (output_index, index(root.get("content_index"))?);
+            let delta = text(root.get("delta"))?;
+            if !delta.is_empty() {
+                mark_seen(&mut state.text_segments_seen, segment, budget)?;
             }
+            state.text.delta(segment, delta, &mut output)?;
+        }
+        Some("response.output_text.done") => {
+            let segment = (output_index, index(root.get("content_index"))?);
+            mark_seen(&mut state.text_segments_seen, segment, budget)?;
+            state.text.finish(segment, root.get("text"), &mut output)?;
         }
         Some("response.reasoning_text.delta") => {
             let output_index = event_index(root, "output_index")?;
             let delta = text(root.get("delta"))?;
             if !delta.is_empty() {
-                state.reasoning_seen.insert(output_index);
+                mark_seen(&mut state.reasoning_seen, output_index, budget)?;
                 output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(delta)));
             }
         }
@@ -616,32 +680,32 @@ pub fn decode_sse(
                 && let Some(full) = root.get("text").and_then(Value::as_str)
                 && !full.is_empty()
             {
-                state.reasoning_seen.insert(output_index);
+                mark_seen(&mut state.reasoning_seen, output_index, budget)?;
                 output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
                     full.into(),
                 )));
             }
         }
         Some("response.function_call_arguments.delta") => {
-            let output_index = event_index(root, "output_index")?;
-            let arguments = text(root.get("delta"))?;
+            let arguments = root
+                .get("delta")
+                .and_then(Value::as_str)
+                .ok_or("text content is required")?;
             if !arguments.is_empty() {
-                let call = state.calls.entry(output_index).or_default();
+                let call = call_at(state, output_index, budget)?;
                 if !call.arguments_complete {
-                    call.arguments.push_str(&arguments);
+                    budget.append(&mut call.arguments, arguments, 0)?;
                     if let Some(index) = call.index {
-                        output.push(StreamEvent::ToolCallDelta { index, arguments });
+                        output.push(StreamEvent::ToolCallDelta {
+                            index,
+                            arguments: arguments.into(),
+                        });
                     }
                 }
             }
         }
         Some("response.function_call_arguments.done") => {
-            let output_index = event_index(root, "output_index")?;
-            state
-                .calls
-                .entry(output_index)
-                .or_default()
-                .finish_arguments(root, &mut output);
+            call_at(state, output_index, budget)?.finish_arguments(root, &mut output, budget)?;
         }
         Some("response.completed") => {
             let response = root.get("response").ok_or("missing response")?;
@@ -665,6 +729,9 @@ pub fn decode_sse(
         Some("response.failed") | Some("error") => return Err("upstream stream error".into()),
         _ => {}
     }
+    if state.finished {
+        budget.clear_active();
+    }
     Ok(output)
 }
 
@@ -680,12 +747,13 @@ mod tests {
             ("incomplete", FinishReason::Length),
         ] {
             let mut state = crate::protocol::ResponsesState::default();
+            let mut budget = DecodeBudget::default();
             let chunk = "甲".repeat(128 * 1024);
             for index in 0..3 {
                 let event = json!({"type":"response.output_text.delta",
                     "output_index":index,"delta":chunk});
                 assert_eq!(
-                    decode_sse(event.as_object().unwrap(), &mut state).unwrap(),
+                    decode_sse(event.as_object().unwrap(), &mut state, &mut budget).unwrap(),
                     [StreamEvent::Delta(chunk.clone())]
                 );
             }
@@ -699,7 +767,7 @@ mod tests {
                 terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
             }
             assert_eq!(
-                decode_sse(terminal.as_object().unwrap(), &mut state).unwrap(),
+                decode_sse(terminal.as_object().unwrap(), &mut state, &mut budget).unwrap(),
                 [
                     StreamEvent::Usage {
                         input_tokens: 7,
@@ -721,7 +789,7 @@ mod tests {
                 terminal,
             ] {
                 assert!(
-                    decode_sse(late.as_object().unwrap(), &mut state)
+                    decode_sse(late.as_object().unwrap(), &mut state, &mut budget)
                         .unwrap()
                         .is_empty()
                 );

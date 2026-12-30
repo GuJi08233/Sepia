@@ -958,6 +958,8 @@ pub async fn relay(
     guard.observe_completion(state.clone(), request.model.clone(), request.stream);
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
+    // Other legs may still need a retry round. Never reread an oversized reply.
+    let mut limited_legs = std::collections::HashSet::new();
     let mut conversion: Option<&'static str> = None;
     let mut other_local_failure = false;
     let mut quota_error = None;
@@ -1023,6 +1025,10 @@ pub async fn relay(
                     ..provider.clone()
                 };
                 'legs: for (leg, protocol) in protocols.iter().enumerate() {
+                    let leg_id = (candidate_index, address.id, leg);
+                    if limited_legs.contains(&leg_id) {
+                        continue;
+                    }
                     let last_leg = leg + 1 == protocols.len();
                     let endpoint = crate::relay::endpoint_label(*protocol);
                     // Each leg tries each eligible key ID at most once. Counting
@@ -1553,7 +1559,7 @@ pub async fn relay(
                                     snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
                                 )
                                 .await
-                                .map_err(StreamPreparationError::Other)
+                                .map_err(StreamPreparationError::from)
                             }
                             .await;
                             let feed = match feed {
@@ -1571,10 +1577,23 @@ pub async fn relay(
                                     )
                                     .await;
                                 }
-                                Err(StreamPreparationError::Other(message)) => {
-                                    let retry =
-                                        crate::relay::retryable_decode_error(*protocol, &message);
-                                    retryable_failure |= retry;
+                                Err(error) => {
+                                    let (message, retry) = match error {
+                                        StreamPreparationError::Limit(message) => {
+                                            limited_legs.insert(leg_id);
+                                            (message.to_owned(), false)
+                                        }
+                                        StreamPreparationError::Other(message) => {
+                                            let retry = crate::relay::retryable_decode_error(
+                                                *protocol, &message,
+                                            );
+                                            retryable_failure |= retry;
+                                            (message, retry)
+                                        }
+                                        StreamPreparationError::SubscriptionsUnavailable(..) => {
+                                            unreachable!("subscription failure handled above")
+                                        }
+                                    };
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,
@@ -1690,12 +1709,19 @@ pub async fn relay(
                             )
                             .await),
                             (Some(_), None) => crate::relay::read_persistent_json(response).await,
-                            (None, _) => response.json().await.map_err(|_| "invalid upstream JSON"),
+                            (None, _) => crate::relay::read_upstream_json(response).await,
                         };
                         let value = match result {
                             Ok(value) => value,
-                            Err(message) => {
-                                retryable_failure = true;
+                            Err(error) => {
+                                let limited =
+                                    matches!(error, crate::relay::UpstreamFailure::Limit(_));
+                                if limited {
+                                    limited_legs.insert(leg_id);
+                                } else {
+                                    retryable_failure = true;
+                                }
+                                let message = error.message();
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1710,7 +1736,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
-                                        status: "retry",
+                                        status: if limited { "failed" } else { "retry" },
                                         error: Some(&format!("{message} ({endpoint})")),
                                         input_tokens: 0,
                                         output_tokens: 0,

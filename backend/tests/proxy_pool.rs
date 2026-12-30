@@ -2576,16 +2576,91 @@ async fn occupied_tunnel_inlet_is_reallocated_before_startup() {
 /// through the vanished-node delete.
 #[tokio::test]
 async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
+    assert_failed_refresh_keeps_nodes(
+        "raw",
+        "http://real.example:8080",
+        &[
+            ("http://two.example:0", "no usable nodes"),
+            ("not-a-proxy://x", "no usable nodes"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn auto_refresh_keeps_existing_nodes_for_yaml_with_a_url_key() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let yaml = "ftp://docs.example: |\n  http://example.org:80";
+    let empty_block = "http://docs.example#section: |-\n\"proxies\": []";
+    let flow = "---\n{\nproxies: [],\nhttp://docs.example#section\n}\n...";
+    let anchored_block = "http://docs.example#section: &note |-\n\"proxies\": []";
+    let anchored_flow = "&root {\nproxies: [{type: http, server: real.example, port: 8080}],\nhttp://docs.example#section\n}";
+    let bom_mapping = "\u{feff}http://docs.example#section: {title: intro}\n\"proxies\": []";
+    let quoted_flow = "proxies: [{type: http, server: real.example, port: 8080}]\n\"note: title\": &nested {\nhttp://docs.example#section\n}";
+    let truncated = quoted_flow.strip_suffix('}').unwrap();
+    let explicit_key = "http://docs.example#section: &note text\n? proxies";
+    let explicit_key_first = "? proxies\nhttp://docs.example#section: &note text";
+    let truncated_item = "proxies: []\nnotes:\n  - {\nhttp://docs.example#section";
+    let uri_before_item = "http://docs.example#section\nproxies: []\nnotes:\n  - {";
+    let quoted_bracket = "http://docs.example#section: [\"end]\",\nhttp://nested.example#part]";
+    let truncated_bracket = quoted_bracket.strip_suffix(']').unwrap();
+    let double_quoted = "\"intro\nhttp://docs.example#section\nend\"";
+    let single_quoted = "'intro\nhttp://docs.example#section\nend'";
+    let documents = [
+        (yaml, "invalid subscription document"),
+        (empty_block, "no usable nodes"),
+        (flow, "no usable nodes"),
+        (anchored_block, "no usable nodes"),
+        (bom_mapping, "no usable nodes"),
+        (truncated, "invalid subscription document"),
+        (explicit_key, "invalid clash subscription"),
+        (explicit_key_first, "invalid clash subscription"),
+        (truncated_item, "invalid subscription document"),
+        (uri_before_item, "invalid subscription document"),
+        (
+            "- {\nhttp://docs.example#section",
+            "invalid subscription document",
+        ),
+        ("http://docs.example#section\n- {", "no usable nodes"),
+        (quoted_bracket, "invalid subscription document"),
+        (truncated_bracket, "invalid subscription document"),
+        (double_quoted, "no usable nodes"),
+        (single_quoted, "no usable nodes"),
+    ];
+    let encoded = documents.map(|(body, _)| STANDARD.encode(body));
+    let mut cases = documents.to_vec();
+    cases.extend(
+        encoded
+            .iter()
+            .map(|body| (body.as_str(), "no usable nodes")),
+    );
+    let encoded_initial = STANDARD.encode(anchored_flow);
+    cases.push((&encoded_initial, "no usable nodes"));
+    assert_failed_refresh_keeps_nodes("auto", anchored_flow, &cases).await;
+
+    let bom_flow = format!("\u{feff}{anchored_flow}");
+    for document in [bom_flow.as_str(), quoted_flow] {
+        assert_failed_refresh_keeps_nodes(
+            "auto",
+            document,
+            &[(&STANDARD.encode(document), "no usable nodes")],
+        )
+        .await;
+    }
+}
+
+async fn assert_failed_refresh_keeps_nodes(format: &str, initial: &str, cases: &[(&str, &str)]) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("empty-feed.db"))
         .await
         .unwrap();
     let keys = KeyStore::testing();
-    let body = Arc::new(Mutex::new("http://u:p@127.0.0.1:8080\n".to_string()));
+    let body = Arc::new(Mutex::new(initial.to_string()));
     let feed = feed_server(body.clone()).await;
     let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
     let subscription = store
-        .create_proxy_subscription(pool.id, &format!("http://{feed}/sub"), "raw", 3600, true)
+        .create_proxy_subscription(pool.id, &format!("http://{feed}/sub"), format, 3600, true)
         .await
         .unwrap();
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
@@ -2595,13 +2670,15 @@ async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
         .unwrap();
     let original = store.proxy_entries(pool.id).await.unwrap();
     assert_eq!(original.len(), 1);
-    for invalid in ["http://two.example:0", "not-a-proxy://x"] {
+    assert_eq!(original[0].host, "real.example");
+    assert_eq!(original[0].port, 8080);
+    for &(invalid, expected) in cases {
         *body.lock().unwrap() = invalid.to_string();
         let failure = store
             .refresh_proxy_subscription(subscription.id, &client, &keys, None)
             .await
             .unwrap_err();
-        assert!(failure.contains("no usable nodes"), "{failure}");
+        assert!(failure.contains(expected), "{failure}");
         let entries = store.proxy_entries(pool.id).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, original[0].id);

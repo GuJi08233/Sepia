@@ -68,6 +68,33 @@ fn masked_headers(config: &crate::rewrite::RewriteConfig) -> Vec<(String, String
         .collect()
 }
 
+async fn probe_error(response: reqwest::Response, endpoint: &str) -> String {
+    use crate::upstream_body::{ERROR_BODY_LIMIT, read_limited};
+    let status = response.status();
+    let detail = read_limited(response, ERROR_BODY_LIMIT)
+        .await
+        .map(|bytes| upstream_detail(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default();
+    if detail.trim().is_empty() {
+        format!("upstream HTTP {status} ({endpoint})")
+    } else {
+        format!("upstream HTTP {status} ({endpoint}): {detail}")
+    }
+}
+
+async fn probe_json(
+    response: reqwest::Response,
+    endpoint: &str,
+) -> Result<serde_json::Value, String> {
+    use crate::upstream_body::{BodyReadError, RESPONSE_LIMIT, read_json_limited};
+    read_json_limited(response, RESPONSE_LIMIT)
+        .await
+        .map_err(|error| match error {
+            BodyReadError::TooLarge => format!("upstream response exceeds 16 MiB ({endpoint})"),
+            _ => format!("invalid upstream JSON ({endpoint})"),
+        })
+}
+
 fn upstream_detail(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -352,12 +379,11 @@ async fn probe_model_for_prompt(
         let latency_ms = started.elapsed().as_millis() as i64;
         let status = response.status();
         if !status.is_success() {
-            let detail = upstream_detail(&response.text().await.unwrap_or_default());
             outcome = Some(ProbeOutcome {
                 ok: false,
                 latency_ms,
                 endpoint,
-                error: Some(format!("upstream HTTP {status} ({endpoint}): {detail}")),
+                error: Some(probe_error(response, endpoint).await),
                 status_code: Some(status.as_u16()),
                 reply: None,
                 full_reply: None,
@@ -371,14 +397,10 @@ async fn probe_model_for_prompt(
             // proxy health; provider_fetch records only its actual host sends.
             break 'legs;
         }
-        let value = match response.json::<serde_json::Value>().await {
+        let value = match probe_json(response, endpoint).await {
             Ok(value) => value,
-            Err(_) => {
-                outcome = Some(failure(
-                    started,
-                    endpoint,
-                    format!("invalid upstream JSON ({endpoint})"),
-                ));
+            Err(message) => {
+                outcome = Some(failure(started, endpoint, message));
                 continue;
             }
         };
@@ -499,13 +521,7 @@ async fn probe_model_with_prompt(
         let latency_ms = started.elapsed().as_millis() as i64;
         let status = response.status();
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
-            let detail = upstream_detail(&detail);
-            let message = if detail.trim().is_empty() {
-                format!("upstream HTTP {status} ({endpoint})")
-            } else {
-                format!("upstream HTTP {status} ({endpoint}): {detail}")
-            };
+            let message = probe_error(response, endpoint).await;
             last = Some(ProbeOutcome {
                 ok: false,
                 latency_ms,
@@ -527,14 +543,10 @@ async fn probe_model_with_prompt(
             }
             return last.unwrap();
         }
-        let value = match response.json::<serde_json::Value>().await {
+        let value = match probe_json(response, endpoint).await {
             Ok(value) => value,
-            Err(_) => {
-                last = Some(failure(
-                    started,
-                    endpoint,
-                    format!("invalid upstream JSON ({endpoint})"),
-                ));
+            Err(message) => {
+                last = Some(failure(started, endpoint, message));
                 continue;
             }
         };
@@ -587,5 +599,33 @@ impl ProbeOutcome {
             "effective_model": self.effective_model,
             "headers": self.headers.iter().map(|(name, value)| serde_json::json!({"name":name,"value":value})).collect::<Vec<_>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probes_bound_success_and_error_details() {
+        let response = |status: u16, body: String| {
+            axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into()
+        };
+        let large = " ".repeat(crate::upstream_body::RESPONSE_LIMIT + 1);
+        let error = probe_json(response(200, large), "chat").await.unwrap_err();
+        assert_eq!(error, "upstream response exceeds 16 MiB (chat)");
+        let large = "x".repeat(crate::upstream_body::ERROR_BODY_LIMIT + 1);
+        assert_eq!(
+            probe_error(response(404, large), "chat").await,
+            "upstream HTTP 404 Not Found (chat)"
+        );
+        assert_eq!(
+            probe_error(response(404, r#"{"message":"missing"}"#.into()), "chat").await,
+            "upstream HTTP 404 Not Found (chat): missing"
+        );
     }
 }

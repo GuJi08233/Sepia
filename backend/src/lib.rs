@@ -63,6 +63,7 @@ pub(crate) mod stream_capture;
 pub(crate) mod totp;
 pub mod tunnel;
 pub mod updates;
+mod upstream_body;
 pub mod webauthn;
 
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
