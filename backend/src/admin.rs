@@ -1595,7 +1595,7 @@ async fn providers(
             .unwrap_or((false, None, String::new()));
         let monitor = monitors
             .remove(&provider.id)
-            .unwrap_or_else(|| state.store.default_provider_monitor(provider.id));
+            .unwrap_or_else(|| crate::store::Store::default_provider_monitor(provider.id));
         let headers = if session.role == UserRole::Admin {
             provider.rewrite.headers.clone()
         } else {
