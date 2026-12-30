@@ -16,7 +16,11 @@
 //! placeholder derivation are a Rust port of the privacy module of AstrLink
 //! (https://github.com/Calcium-Ion/AstrLink, Apache-2.0), modified for this
 //! gateway; see `frontend/THIRD_PARTY_NOTICES.md`.
+mod history;
+pub(crate) use history::HistoryPrivacy;
+
 use crate::protocol::{ChatRequest, ChatResponse, ContentBlock, StreamEvent};
+use crate::responses::InstructionSource;
 use hmac::{Hmac, Mac};
 use ipnet::IpNet;
 use regex::Regex;
@@ -29,7 +33,11 @@ use std::sync::LazyLock;
 const DERIVATION_INFO: &[u8] = b"sepia/privacy-placeholder/v1";
 const PLACEHOLDER_HEX: usize = 16;
 static PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^<[a-z_]+_[0-9a-f]{16}>$").expect("placeholder pattern"));
+    LazyLock::new(|| Regex::new(r"<[a-z_]+_[0-9a-f]{16}>").expect("placeholder pattern"));
+pub(crate) fn placeholder_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    PLACEHOLDER.find_iter(text).map(|m| m.range())
+}
+
 static LOWER_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_]*$").expect("name pattern"));
 static CONSTANT_NAME: LazyLock<Regex> =
@@ -803,6 +811,12 @@ pub struct Policy {
     allowlist: Allowlist,
 }
 
+impl Policy {
+    pub(crate) fn can_record_model(&self, model: &str) -> bool {
+        self.action == Action::Warn || detect(self, model).is_empty()
+    }
+}
+
 /// Builds the policy from workspace settings. Invalid persisted values fall
 /// back to their defaults; saving a setting validates it first.
 pub fn policy(settings: &HashMap<String, Value>) -> Option<Policy> {
@@ -991,7 +1005,9 @@ fn detect<'t>(policy: &Policy, text: &'t str) -> Vec<Finding<'t>> {
         for (start, end, value) in spec.spans(text) {
             // A value that is already a placeholder belongs to an earlier
             // turn; redacting it again would chain placeholders.
-            if PLACEHOLDER.is_match(value) || policy.allowlist.allows(spec.kind, value) {
+            if placeholder_ranges(value).next() == Some(0..value.len())
+                || policy.allowlist.allows(spec.kind, value)
+            {
                 continue;
             }
             candidates.push(Finding {
@@ -1073,15 +1089,7 @@ fn plan(
     let mut replacements = Vec::with_capacity(findings.len());
     for finding in findings {
         let placeholder = allocator.placeholder(finding.kind, finding.value);
-        if !redactions
-            .iter()
-            .any(|redaction| redaction.placeholder == placeholder)
-        {
-            redactions.push(Redaction {
-                value: finding.value.to_owned(),
-                placeholder: placeholder.clone(),
-            });
-        }
+        remember_redaction(redactions, &placeholder, finding.value);
         replacements.push((finding.start, finding.end, placeholder));
     }
     replacements
@@ -1104,9 +1112,33 @@ fn rewrite_spans(text: &mut String, replacements: &[(usize, usize, String)]) {
     *text = rewritten;
 }
 
+fn remember_redaction(redactions: &mut Vec<Redaction>, placeholder: &str, value: &str) {
+    if !redactions
+        .iter()
+        .any(|entry| entry.placeholder == placeholder)
+    {
+        redactions.push(Redaction {
+            value: value.to_owned(),
+            placeholder: placeholder.to_owned(),
+        });
+    }
+}
+
+enum NativeContext {
+    Request,
+    Input(usize),
+    Part(Vec<history::Span>),
+    StreamEnvelope,
+    Other,
+}
+
 /// A single inspection shares counts and placeholder allocation across the
 /// fields of the request representation that will actually be sent.
 struct Inspection<'a> {
+    // A storage projection never publishes findings or a restoration map.
+    history: Option<&'a [Redaction]>,
+    history_budget: Option<&'a crate::stream_capture::ResponseBudget>,
+    instructions: BTreeMap<InstructionSource, Vec<history::Span>>,
     policy: &'a Policy,
     allocator: Allocator<'a>,
     outcome: Outcome,
@@ -1115,6 +1147,9 @@ struct Inspection<'a> {
 impl<'a> Inspection<'a> {
     fn new(policy: &'a Policy, key: &'a [u8; 32]) -> Self {
         Self {
+            history: None,
+            history_budget: None,
+            instructions: BTreeMap::new(),
             policy,
             allocator: Allocator {
                 key,
@@ -1149,43 +1184,121 @@ impl<'a> Inspection<'a> {
     }
 
     fn protected(&mut self, text: &str) {
+        // Restoration can move a contextual match into a key or an opaque
+        // field without its original label. Such fields cannot be rewritten.
+        if self.history.is_some_and(|restored| {
+            restored
+                .iter()
+                .any(|entry| !entry.value.is_empty() && text.contains(&entry.value))
+        }) {
+            self.outcome.decision = Decision::Block;
+        }
+        self.structural(text);
+    }
+
+    // The stream restorer only edits content and serialized arguments.
+    // Protocol field names and fixed values cannot contain its substitutions.
+    fn structural(&mut self, text: &str) {
         for finding in detect(self.policy, text) {
             self.cannot_rewrite(finding.kind);
         }
     }
 
-    // Check the logical text before rewriting individual parts. A match
-    // spanning multiple parts cannot be replaced safely in any one of them.
-    fn check_text_parts(&mut self, items: &[Value]) {
-        let mut parts = items.iter().filter_map(|item| item["text"].as_str());
-        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
-            return;
-        };
-        let mut joined = first.to_owned();
-        let mut boundaries = Vec::new();
-        for part in std::iter::once(second).chain(parts) {
-            boundaries.push(joined.len());
-            joined.push_str(part);
+    fn native_request(&mut self, body: &mut Value) {
+        let mut sources = Vec::new();
+        let joined = crate::responses::folded_instructions(body, |source, range| {
+            sources.push((source, range));
+        });
+        if sources.len() > 1 {
+            self.instructions = self.project_spans(&joined, sources);
         }
-        for finding in detect(self.policy, &joined) {
-            let next = boundaries.partition_point(|&end| end <= finding.start);
-            if boundaries.get(next).is_some_and(|&end| end < finding.end) {
-                self.cannot_rewrite(finding.kind);
-            }
+        self.native_with_text(body, NativeContext::Request);
+        for span in std::mem::take(&mut self.instructions)
+            .into_values()
+            .flatten()
+        {
+            self.unmappable(&span);
         }
     }
 
-    fn native_string(&mut self, text: &mut String) -> bool {
+    // Inspect native concatenation as well as the decoded system prompt.
+    // Both projections and local rules use offsets in the original strings.
+    fn text_parts(&mut self, items: &mut [Value], message: Option<usize>) {
+        let parts = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| item["text"].as_str().map(|text| (index, text)));
+        let mut spans = BTreeMap::new();
+        if parts.clone().nth(1).is_some() {
+            let joined = parts.clone().map(|(_, text)| text).collect::<String>();
+            let mut offset = 0;
+            let sources = parts.map(|(index, text)| {
+                let start = offset;
+                offset += text.len();
+                (index, start..offset)
+            });
+            spans = self.project_spans(&joined, sources);
+        }
+        for (index, item) in items.iter_mut().enumerate() {
+            let mut local = spans.remove(&index).unwrap_or_default();
+            if let Some(i) = message
+                && let Some(extra) = self.instructions.remove(&InstructionSource::Part(i, index))
+            {
+                local.extend(extra);
+            }
+            self.native_with_text(item, NativeContext::Part(local));
+        }
+    }
+
+    fn native_string(&mut self, text: &mut String, contextual: Vec<history::Span>) -> bool {
         // A data URI is opaque regardless of the field carrying it.
         if text
             .trim_start()
             .get(..5)
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
         {
-            self.protected(text);
+            if contextual.is_empty() {
+                self.protected(text);
+            } else {
+                for span in self.text_spans(text, contextual) {
+                    self.unmappable(&span);
+                }
+            }
             return false;
         }
-        self.text(text) && self.policy.action == Action::Redact
+        let redact = self.policy.action == Action::Redact;
+        let report = self.history.is_none() || !redact;
+        if contextual.is_empty() && report {
+            return self.text(text) && redact;
+        }
+        let spans = self.text_spans(text, contextual);
+        if spans.is_empty() {
+            return false;
+        }
+        let mut rewritten = String::new();
+        let mut copied = 0;
+        for span in spans {
+            if report && let Some(kind) = span.kind {
+                *self.outcome.counts.entry(kind).or_default() += 1;
+                if redact && self.policy.restore {
+                    remember_redaction(
+                        &mut self.outcome.redactions,
+                        &span.replacement,
+                        &text[span.start..span.end],
+                    );
+                }
+            }
+            if redact {
+                rewritten.push_str(&text[copied..span.start]);
+                rewritten.push_str(&span.replacement);
+                copied = span.end;
+            }
+        }
+        if redact {
+            rewritten.push_str(&text[copied..]);
+            *text = rewritten;
+        }
+        redact
     }
 
     fn invalid_arguments(&mut self, raw: &str) {
@@ -1238,7 +1351,7 @@ impl<'a> Inspection<'a> {
             };
             if rest.trim_start().starts_with(':') {
                 self.protected(&text);
-            } else if self.native_string(&mut text) {
+            } else if self.native_string(&mut text, Vec::new()) {
                 rewritten.push_str(&raw[copied..start]);
                 let serialized = Value::String(text).to_string();
                 string_values.push((rewritten.len(), serialized.len()));
@@ -1285,9 +1398,13 @@ impl<'a> Inspection<'a> {
     }
 
     fn native(&mut self, value: &mut Value) {
+        self.native_with_text(value, NativeContext::Other);
+    }
+
+    fn native_with_text(&mut self, value: &mut Value, mut context: NativeContext) {
         match value {
             Value::String(text) => {
-                self.native_string(text);
+                self.native_string(text, Vec::new());
             }
             Value::Array(items) => {
                 for item in items {
@@ -1295,18 +1412,88 @@ impl<'a> Inspection<'a> {
                 }
             }
             Value::Object(fields) => {
+                let envelope = matches!(context, NativeContext::StreamEnvelope);
                 let kind = fields.get("type").and_then(Value::as_str);
-                let function_call = kind == Some("function_call");
+                let function_call = kind == Some("function_call")
+                    || (self.history.is_some()
+                        && kind == Some("response.function_call_arguments.done"));
+                let starting_call = self.history.is_some()
+                    && fields.get("status").is_some_and(|s| s == "in_progress");
                 let media = matches!(kind, Some("input_image" | "input_file"));
                 for (name, field) in fields {
-                    self.protected(name);
-                    if matches!(name.as_str(), "output" | "content" | "summary")
-                        && let Value::Array(parts) = field
-                    {
-                        self.check_text_parts(parts);
-                    }
+                    self.structural(name);
                     match (name.as_str(), field) {
-                        ("arguments", Value::String(raw)) if function_call => self.arguments(raw),
+                        // Only follow StreamEncoder's event, response and output
+                        // items. Nested user data can have the same field names.
+                        ("response" | "item", field) if envelope => {
+                            self.native_with_text(field, NativeContext::StreamEnvelope);
+                        }
+                        ("output", Value::Array(items)) if envelope => {
+                            for item in items {
+                                self.native_with_text(item, NativeContext::StreamEnvelope);
+                            }
+                        }
+                        (name, Value::String(value))
+                            if envelope
+                                && matches!(
+                                    (name, value.as_str()),
+                                    ("id" | "item_id" | "object", _)
+                                        | ("truncation", "disabled" | "auto")
+                                        | ("tool_choice", "auto" | "none" | "required")
+                                ) =>
+                        {
+                            self.structural(value);
+                        }
+                        ("input", Value::Array(items))
+                            if matches!(context, NativeContext::Request) =>
+                        {
+                            for (index, item) in items.iter_mut().enumerate() {
+                                self.native_with_text(item, NativeContext::Input(index));
+                            }
+                        }
+                        ("instructions", Value::String(text))
+                            if matches!(context, NativeContext::Request) =>
+                        {
+                            let spans = self.instructions.remove(&InstructionSource::Instructions);
+                            self.native_string(text, spans.unwrap_or_default());
+                        }
+                        ("content", Value::String(text)) => {
+                            let spans = match context {
+                                NativeContext::Input(i) => {
+                                    self.instructions.remove(&InstructionSource::Content(i))
+                                }
+                                _ => None,
+                            };
+                            self.native_string(text, spans.unwrap_or_default());
+                        }
+                        ("output" | "content" | "summary", Value::Array(parts)) => {
+                            let message = match context {
+                                NativeContext::Input(i) if name == "content" => Some(i),
+                                _ => None,
+                            };
+                            self.text_parts(parts, message);
+                        }
+                        ("text", Value::String(text)) => {
+                            let spans = match &mut context {
+                                NativeContext::Part(spans) => std::mem::take(spans),
+                                _ => Vec::new(),
+                            };
+                            self.native_string(text, spans);
+                        }
+                        ("arguments", Value::String(raw)) if function_call => {
+                            if !starting_call || !raw.is_empty() {
+                                self.arguments(raw);
+                            }
+                        }
+                        ("status" | "role" | "type", Value::String(value))
+                            if self.history.is_some() =>
+                        {
+                            self.structural(value)
+                        }
+                        (
+                            "id" | "item_id" | "call_id" | "previous_response_id" | "file_id",
+                            Value::String(id),
+                        ) if self.history.is_some() => self.protected(id),
                         // A placeholder would point to a different resource.
                         ("image_url" | "file_url" | "file_id", Value::String(reference))
                             if media =>
@@ -1323,7 +1510,7 @@ impl<'a> Inspection<'a> {
                     }
                 }
             }
-            Value::Number(number) => self.protected(&number.to_string()),
+            Value::Number(number) => self.structural(&number.to_string()),
             _ => {}
         }
     }
@@ -1531,7 +1718,7 @@ pub(crate) fn inspect_auxiliary(
 
 pub(crate) fn apply_persistent(policy: &Policy, key: &[u8; 32], body: &mut Value) -> Outcome {
     let mut inspection = Inspection::new(policy, key);
-    inspection.native(body);
+    inspection.native_request(body);
     inspection.finish()
 }
 
@@ -2780,6 +2967,38 @@ mod tests {
                 vec![StreamEvent::Delta("<".into()), call]
             );
             assert!(restorer.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn contextual_prompt_matches_are_counted_once_across_projections() {
+        use serde_json::json;
+        let original = json!({
+            "instructions":"标记=",
+            "input":[
+                {"role":"system","content":"north"},
+                {"role":"developer","content":[
+                    {"type":"input_text","text":"标记="},
+                    {"type":"input_text","text":"south"}
+                ]}
+            ]
+        });
+        for action in [Action::Warn, Action::Block, Action::Redact] {
+            let mut policy = policy_with(action);
+            policy.specs = vec![
+                Spec::new(Kind::Email, r"标记=\s*(?P<value>north|south)", None, None).unwrap(),
+            ];
+            let mut body = original.clone();
+            let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+            assert_eq!(outcome.decision, decision_of(action));
+            assert_eq!(outcome.counts, BTreeMap::from([(Kind::Email, 2)]));
+            if action == Action::Redact {
+                assert_eq!(outcome.redactions.len(), 2);
+                assert!(!body.to_string().contains("north"));
+                assert!(!body.to_string().contains("south"));
+            } else {
+                assert_eq!(body, original);
+            }
         }
     }
 

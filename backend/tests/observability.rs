@@ -1093,3 +1093,70 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
     assert_eq!(count().await, left);
 }
+
+#[tokio::test]
+async fn response_retention_follows_setting_and_preserves_active_rows() {
+    let db = "responses-retention.db";
+    let (store, _, directory) = seeded(db, ([127, 0, 0, 1], 8080).into()).await;
+    let pool = external_pool(directory.path(), db).await;
+    let events = sepia_gateway::events::Events::new();
+    let conversation = store
+        .create_conversation(1, &json!({}), &[json!({"content":"keep"})])
+        .await
+        .unwrap();
+    let id = conversation["id"].as_str().unwrap();
+    sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 201)
+        INSERT INTO api_responses (id,client_key_id,conversation_id,model,status,request_json,input_items_json,created_at,updated_at)
+        SELECT 'old-' || n,1,?,'chat',CASE n%4 WHEN 0 THEN 'completed' WHEN 1 THEN 'failed' WHEN 2 THEN 'cancelled' ELSE 'incomplete' END,
+        '{}','[]','2020-01-01T08:00:00.123+08:00','2020-01-01T00:00:00Z' FROM seq")
+        .bind(id).execute(&pool).await.unwrap();
+    for (name, status, created) in [
+        ("queued", "queued", "2019-01-01T00:00:00Z"),
+        ("active", "in_progress", "2019-01-01T00:00:00Z"),
+        ("unknown", "completed", "invalid"),
+        ("fresh", "completed", "2099-01-01T00:00:00Z"),
+    ] {
+        sqlx::query("INSERT INTO api_responses (id,client_key_id,model,status,request_json,input_items_json,created_at,updated_at)
+            VALUES (?,1,'chat',?,'{}','[]',?,?)")
+            .bind(name).bind(status).bind(created).bind(created).execute(&pool).await.unwrap();
+    }
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_responses WHERE id LIKE 'old-%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    assert_eq!(count().await, 201);
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    // A committed setting change is visible to the next batch, without a timing race.
+    sqlx::query(
+        "CREATE TRIGGER stop_sweep AFTER DELETE ON api_responses BEGIN
+        UPDATE workspace_settings SET value='0' WHERE key='body_retention_days'; END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    assert_eq!(count().await, 101);
+    sqlx::query("DROP TRIGGER stop_sweep")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    assert_eq!(count().await, 0);
+    let kept: Vec<String> = sqlx::query_scalar("SELECT id FROM api_responses ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["active", "fresh", "queued", "unknown"]);
+    assert!(store.conversation(1, id).await.unwrap().is_some());
+    assert!(store.response(1, "unknown").await.is_err());
+}

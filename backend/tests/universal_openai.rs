@@ -63,6 +63,15 @@ async fn store_with_route(
     protocol: ProviderProtocol,
     address: SocketAddr,
 ) -> (Store, String, tempfile::TempDir) {
+    store_with_prompt_rules(db, protocol, address, Default::default()).await
+}
+
+async fn store_with_prompt_rules(
+    db: &str,
+    protocol: ProviderProtocol,
+    address: SocketAddr,
+    rewrite: sepia_gateway::rewrite::RewriteConfig,
+) -> (Store, String, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join(db)).await.unwrap();
     let provider = store
@@ -93,7 +102,7 @@ async fn store_with_route(
             is_default: true,
             list_members: true,
             candidates: vec![],
-            rewrite: Default::default(),
+            rewrite,
         })
         .await
         .unwrap();
@@ -288,6 +297,9 @@ async fn persistent_reasoning_polls_native_background_and_replays_native_output(
         .await
         .unwrap();
         assert_eq!(value["status"], expected, "{value}");
+        assert_eq!(queued["created_at"], value["created_at"]);
+        assert!(value["created_at"].as_i64().unwrap() > 0);
+        assert_eq!(value["completed_at"].is_i64(), expected == "completed");
         if expected == "completed" {
             assert_eq!(value["output"][0]["type"], "reasoning_deadline");
             assert_eq!(value["output"][1]["encrypted_content"], "sealed");
@@ -464,6 +476,13 @@ async fn persistent_privacy_redacts_the_logged_and_sent_input_and_rechecks_histo
     assert!(placeholder.starts_with("<email_") && logged.contains(placeholder));
     assert_eq!(first["output"][1]["summary"][0]["text"], email);
     assert_eq!(first["output"][2]["content"][0]["text"], email);
+    let stored = store.response(1, &record.id).await.unwrap().unwrap();
+    assert_eq!(stored.output_items[1]["summary"][0]["text"], placeholder);
+    assert_eq!(stored.output_items[2]["content"][0]["text"], placeholder);
+    assert!(!stored.request_json.to_string().contains(email));
+    assert!(!stored.response_json.unwrap().to_string().contains(email));
+    let (_, response_log) = store.request_bodies(&record.id).await.unwrap().unwrap();
+    assert!(!response_log.unwrap().contains(email));
 
     // The replayed deadline alone selects the native path on the next turn.
     post(json!({
@@ -1498,5 +1517,66 @@ async fn invalid_protocol_shapes_record_each_attempt_and_retain_failover() {
             assert_eq!(requests[0].status, "failed");
             assert!(!requests[0].errors.is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn persistent_rewrites_native_system_parts_once() {
+    use axum::Json;
+    use sepia_gateway::rewrite::{PromptReplaceRule, RewriteConfig};
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sent = captured.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            sent.lock().unwrap().push(body);
+            async {
+                Json(json!({"id":"up","model":"upstream-model","status":"completed","output":[]}))
+            }
+        }),
+    ))
+    .await;
+    let (store, key, _directory) = store_with_prompt_rules(
+        "prompt.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+        RewriteConfig {
+            prompt_replace: vec![PromptReplaceRule {
+                pattern: "word".into(),
+                replacement: "word!".into(),
+            }],
+            ..Default::default()
+        },
+    )
+    .await;
+    let address = gateway(&store).await;
+    for top in [false, true] {
+        let mut body = json!({
+            "model":"chat","tools":[{"type":"clock"}],
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+            "input":[{"role":"system","content":"word"},
+                {"type":"message","role":"developer","content":[{"type":"input_text","text":"word"}]},
+                {"role":"user","content":"word"}]
+        });
+        if top {
+            body["instructions"] = "word".into();
+        }
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let sent = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            sent.get("instructions").and_then(Value::as_str),
+            top.then_some("word!")
+        );
+        assert_eq!(sent["input"][0]["content"], "word!");
+        assert_eq!(sent["input"][1]["content"][0]["text"], "word!");
+        assert_eq!(sent["input"][2], body["input"][2]);
     }
 }

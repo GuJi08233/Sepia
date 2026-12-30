@@ -515,3 +515,55 @@ async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_r
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["content"], "second");
 }
+
+#[tokio::test]
+async fn after_must_resolve_in_current_conversation() {
+    let (address, store, key, _calls, _directory) = setup().await;
+    let current = store
+        .create_conversation(
+            1,
+            &json!({}),
+            &[json!({"id":"here"}), json!({"id":"deleted"})],
+        )
+        .await
+        .unwrap();
+    store
+        .create_conversation(1, &json!({}), &[json!({"id":"elsewhere"})])
+        .await
+        .unwrap();
+    let id = current["id"].as_str().unwrap();
+    assert!(
+        store
+            .delete_conversation_item(1, id, "deleted")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let client = reqwest::Client::new();
+    let root = format!("http://{address}/v1/conversations");
+    for order in ["asc", "desc"] {
+        for after in ["elsewhere", "unknown", "", "deleted"] {
+            let response = client
+                .get(format!("{root}/{id}/items"))
+                .bearer_auth(&key)
+                .query(&[("order", order), ("after", after)])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["message"], "invalid conversation item cursor");
+            assert!(body.get("data").is_none());
+        }
+    }
+    assert_eq!(
+        client
+            .get(format!("{root}/missing/items?after=unknown"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}

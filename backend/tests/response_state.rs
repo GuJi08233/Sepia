@@ -20,6 +20,13 @@ async fn serve(router: Router) -> SocketAddr {
     address
 }
 async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::TempDir) {
+    gateway_for(upstream, ProviderProtocol::OpenAI).await
+}
+
+async fn gateway_for(
+    upstream: Router,
+    protocol: ProviderProtocol,
+) -> (SocketAddr, Store, String, tempfile::TempDir) {
     let upstream = serve(upstream).await;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("responses.db"))
@@ -29,7 +36,7 @@ async fn gateway(upstream: Router) -> (SocketAddr, Store, String, tempfile::Temp
         .create_provider(
             NewProvider {
                 name: "Upstream".into(),
-                protocol: ProviderProtocol::OpenAI,
+                protocol,
                 endpoint: format!("http://{upstream}"),
                 models: vec!["upstream-model".into()],
                 plugin_id: None,
@@ -148,6 +155,8 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
     ));
     let id = created["id"].as_str().unwrap();
     let mut completed = None;
+    assert!(created["created_at"].as_i64().unwrap() > 0);
+    assert_eq!(created.get("completed_at"), Some(&Value::Null));
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(30)).await;
         let current: Value = client
@@ -164,8 +173,11 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
             break;
         }
     }
+    let completed = completed.unwrap();
+    assert_eq!(completed["created_at"], created["created_at"]);
+    assert!(completed["completed_at"].as_i64().unwrap() >= created["created_at"].as_i64().unwrap());
     assert_eq!(
-        completed.unwrap()["output"][0]["content"][0]["text"],
+        completed["output"][0]["content"][0]["text"],
         "Background done"
     );
     let cancelled = client
@@ -191,6 +203,12 @@ async fn background_response_is_polled_and_terminal_cancel_is_a_noop() {
         .unwrap();
     let events = response_events(&replay);
     assert_eq!(events[0]["response"]["id"], id);
+    assert_eq!(events[0]["response"]["created_at"], created["created_at"]);
+    assert_eq!(events[0]["response"]["completed_at"], Value::Null);
+    assert_eq!(
+        events.last().unwrap()["response"]["completed_at"],
+        completed["completed_at"]
+    );
     assert_eq!(events.last().unwrap()["type"], "response.completed");
     assert_eq!(
         events.last().unwrap()["response"]["output"][0]["content"][0]["text"],
@@ -259,6 +277,8 @@ async fn running_background_response_can_be_cancelled() {
         .await
         .unwrap();
     assert_eq!(current["status"], "cancelled");
+    assert_eq!(current["created_at"], created["created_at"]);
+    assert_eq!(current.get("completed_at"), Some(&Value::Null));
     assert_ne!(current["output"][0]["content"][0]["text"], "too late");
 }
 
@@ -432,13 +452,15 @@ async fn unstored_response_cannot_be_retrieved() {
     let created: Value = client
         .post(format!("http://{address}/v1/responses"))
         .bearer_auth(&key)
-        .json(&json!({"model":"chat","input":"Private","store":false}))
+        .json(&json!({"model":"chat","input":"Private","store":false,"created_at":1,"completed_at":2}))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert!(created["created_at"].as_i64().unwrap() > 2);
+    assert!(created["completed_at"].as_i64().unwrap() >= created["created_at"].as_i64().unwrap());
     assert_eq!(created["store"], false);
     assert_eq!(created["output"][0]["content"][0]["text"], "private");
     let response = client
@@ -1017,6 +1039,16 @@ async fn response_replay_preserves_complete_stream_and_exclusive_cursor() {
         let events = response_events(&body);
         let id = events[0]["response"]["id"].as_str().unwrap();
         assert_eq!(events[0]["type"], "response.created");
+        let creation = events[0]["response"]["created_at"].as_i64().unwrap();
+        assert!(creation > 0);
+        for snapshot in events.iter().filter_map(|event| event.get("response")) {
+            assert_eq!(snapshot["created_at"], creation);
+            if snapshot["status"] == "completed" {
+                assert!(snapshot["completed_at"].as_i64().unwrap() >= creation);
+            } else {
+                assert_eq!(snapshot.get("completed_at"), Some(&Value::Null));
+            }
+        }
         assert!(
             events
                 .iter()
@@ -1114,6 +1146,54 @@ async fn dropped_foreground_response_stream_reaches_failed_terminal_state() {
         .unwrap();
     assert_eq!(saved["status"], "failed");
     assert!(saved["error"].is_object());
+}
+
+#[tokio::test]
+async fn stream_start_failure_or_lost_race_precedes_dispatch_and_headers() {
+    let (address, store, key, directory) = gateway(Router::new()).await;
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let create = || {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":"go","stream":true}))
+            .send()
+    };
+    sqlx::query(
+        "CREATE TRIGGER reject_start BEFORE UPDATE OF status ON api_responses
+        WHEN NEW.status='in_progress' BEGIN SELECT RAISE(ABORT,'injected start failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = create().await.unwrap();
+    assert_eq!(response.status(), 500);
+    assert!(response.json::<Value>().await.unwrap()["error"].is_object());
+
+    // Cancellation wins between committing the input and starting the stream.
+    sqlx::query(
+        "CREATE TRIGGER cancel_before_start AFTER UPDATE OF request_json ON api_responses
+        BEGIN UPDATE api_responses SET status='cancelled',cancel_requested=1 WHERE id=NEW.id; END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(create().await.unwrap().status(), 409);
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for status in ["failed", "cancelled"] {
+        let row = requests.iter().find(|row| row.status == status).unwrap();
+        assert!(store.attempts(&row.id).await.unwrap().is_empty());
+        let saved = store.response(1, &row.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, status);
+        assert!(saved.stream_events.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1682,6 +1762,8 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
         let stored = restarted.response(key_id, id).await.unwrap().unwrap();
         assert_eq!(stored.status, "failed", "{id}");
         let body = stored.response_json.expect("persisted failed body");
+        assert_eq!(body["created_at"], stored.created_at);
+        assert_eq!(body.get("completed_at"), Some(&Value::Null));
         assert_eq!(body["status"], "failed", "{id}");
         assert_eq!(body["error"]["code"], "server_error", "{id}");
         assert!(body["error"]["message"].is_string(), "{id}");
@@ -1720,4 +1802,679 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
         "previous failure"
     );
     assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 0);
+}
+
+async fn history_gateway(store: &Store, action: &str, log_bodies: bool) -> SocketAddr {
+    for (name, value) in [
+        ("privacy_enabled", json!(true)),
+        ("privacy_action", json!(action)),
+        (
+            "privacy_custom_rules",
+            json!([{"kind":"account","pattern":"amber-note"}]),
+        ),
+        ("log_bodies", json!(log_bodies)),
+    ] {
+        store.set_setting(name, &value).await.unwrap();
+    }
+    serve(app(AppState::for_testing(store.clone()).await)).await
+}
+
+async fn contextual_gateway(store: &Store, restore: bool) -> SocketAddr {
+    for (name, value) in [
+        ("privacy_enabled", json!(true)),
+        ("privacy_action", json!("redact")),
+        ("privacy_restore", json!(restore)),
+        ("privacy_kinds", json!(["email"])),
+        (
+            "privacy_custom_rules",
+            json!([
+                {"kind":"email","pattern":"标记=(?P<value>[a-f0-9]{32}|status|completed|msg_|disabled|auto)"},
+                {"kind":"email","pattern":r"折行=\s+(?P<value>[a-f0-9]{32})"}
+            ]),
+        ),
+        ("log_bodies", json!(true)),
+    ] {
+        store.set_setting(name, &value).await.unwrap();
+    }
+    serve(app(AppState::for_testing(store.clone()).await)).await
+}
+
+fn response_request(
+    client: &reqwest::Client,
+    address: SocketAddr,
+    key: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+}
+
+async fn terminal_history(
+    store: &Store,
+    id: &str,
+) -> sepia_gateway::response_store::StoredResponse {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = store
+                .response(1, id.strip_prefix("resp_").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(row.status.as_str(), "queued" | "in_progress") {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn request_model_is_checked_before_any_observation_write() {
+    let (_, store, key, directory) = gateway(Router::new()).await;
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE model_writes (present INTEGER)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for action in ["INSERT", "UPDATE"] {
+        sqlx::query(&format!(
+            "CREATE TRIGGER model_{action} AFTER {action} ON requests BEGIN
+            INSERT INTO model_writes SELECT NEW.model != ''; END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (name, value) in [
+        ("privacy_enabled", json!(true)),
+        ("log_bodies", json!(false)),
+        (
+            "privacy_custom_rules",
+            json!([{"kind":"account","pattern":"^(chat|unlisted-.*)$"}]),
+        ),
+    ] {
+        store.set_setting(name, &value).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    for action in ["redact", "block"] {
+        store
+            .set_setting("privacy_action", &json!(action))
+            .await
+            .unwrap();
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let denied = format!("unlisted-{}", uuid::Uuid::new_v4());
+        for (model, persist, status) in [(denied.as_str(), false, 403), ("chat", true, 400)] {
+            let response = client
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({"model":model,"input":"go","store":persist}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+    let (count, found): (i64, i64) =
+        sqlx::query_as("SELECT COUNT(*), SUM(present) FROM model_writes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(count >= 4);
+    assert_eq!(found, 0);
+}
+
+#[tokio::test]
+async fn history_never_commits_unchecked_input() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let message = body["messages"].as_array().unwrap().last().unwrap();
+            reply(message["content"].as_str().unwrap())
+        }),
+    );
+    let (_, store, key, directory) = gateway(upstream).await;
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE observations (found INTEGER NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for action in ["INSERT", "UPDATE"] {
+        sqlx::query(&format!("CREATE TRIGGER inspect_{action} AFTER {action} ON api_responses BEGIN
+            INSERT INTO observations SELECT instr(NEW.request_json || NEW.input_items_json ||
+            COALESCE(NEW.response_json,'') || NEW.output_items_json || NEW.stream_events_json || NEW.model, 'amber-note') > 0;
+            END")).execute(&pool).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+    for (action, logging) in [("redact", false), ("redact", true), ("block", true)] {
+        let address = history_gateway(&store, action, logging).await;
+        let url = format!("http://{address}/v1/responses");
+        if action == "block" {
+            // This field is absent from shared Chat text. Only the expanded
+            // history check can reject it before the body is committed.
+            let denied = client
+                .post(&url)
+                .bearer_auth(&key)
+                .json(&json!({"model":"chat","input":"go","metadata":{"note":"amber-note"}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), 400);
+        }
+        for background in [false, true] {
+            let mut request = json!({"model":"chat","input":"amber-note","metadata":{"note":"amber-note"},
+                "background":background,"conversation":conversation["id"]});
+            if background {
+                request["store"] = false.into();
+            }
+            let result = client
+                .post(&url)
+                .bearer_auth(&key)
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            if action == "block" && !background {
+                assert_eq!(result.status(), 400);
+                continue;
+            }
+            assert_eq!(result.status(), 200);
+            let live: Value = result.json().await.unwrap();
+            let id = live["id"].as_str().unwrap();
+            let row = terminal_history(&store, id).await;
+            if action == "block" {
+                assert_eq!(row.status, "failed");
+                assert!(row.input_items.is_empty());
+                assert!(row.request_json.get("input").is_none());
+                assert!(store.request_bodies(&row.id).await.unwrap().is_none());
+                continue;
+            }
+            assert_eq!(row.status, "completed");
+            assert_eq!(row.input_items.len(), 1);
+            let marker = &row.input_items[0]["content"][0]["text"];
+            assert!(marker.as_str().unwrap().starts_with("<account_"));
+            assert_eq!(row.request_json["metadata"]["note"], *marker);
+            assert_eq!(row.output_items[0]["content"][0]["text"], *marker);
+            if background {
+                assert_eq!(
+                    row.stream_events.last().unwrap()["response"]["output"],
+                    json!(row.output_items)
+                );
+            } else {
+                assert_eq!(live["output"][0]["content"][0]["text"], "amber-note");
+            }
+            let stored: Value = client
+                .get(format!("{url}/{id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(!stored.to_string().contains("amber-note"));
+            let input: Value = client
+                .get(format!("{url}/{id}/input_items"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(input["data"].as_array().unwrap().len(), 1);
+            assert!(!input.to_string().contains("amber-note"));
+            if !background {
+                let bodies = store.request_bodies(&row.id).await.unwrap();
+                assert_eq!(bodies.is_some(), logging);
+                if let Some((request, response)) = bodies {
+                    assert!(!request.contains("amber-note"));
+                    assert!(!response.unwrap().contains("amber-note"));
+                }
+            }
+        }
+    }
+    let items = store
+        .conversation_items(1, conversation["id"].as_str().unwrap(), 100, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(items.len(), 8);
+    assert!(!json!(items).to_string().contains("amber-note"));
+    let (count, found): (i64, i64) =
+        sqlx::query_as("SELECT COUNT(*), SUM(found) FROM observations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(count > 6);
+    assert_eq!(found, 0);
+}
+
+#[tokio::test]
+async fn input_storage_failure_and_prior_cancel_stop_dispatch() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = hits.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { reply("late") }
+        }),
+    );
+    let (address, store, key, directory) = gateway(upstream).await;
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("responses.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_input BEFORE UPDATE OF request_json ON api_responses
+        BEGIN SELECT RAISE(ABORT,'injected input write failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let create = |background| {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":"turn","background":background}))
+            .send()
+    };
+    assert_eq!(create(false).await.unwrap().status(), 500);
+    let queued: Value = create(true).await.unwrap().json().await.unwrap();
+    let failed = terminal_history(&store, queued["id"].as_str().unwrap()).await;
+    assert_eq!(failed.status, "failed");
+    assert!(failed.input_items.is_empty());
+    sqlx::query("DROP TRIGGER reject_input")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Commit cancellation with the progress transition, before relay admission.
+    sqlx::query("CREATE TRIGGER cancel_first AFTER UPDATE OF status ON api_responses
+        WHEN NEW.status='in_progress' BEGIN UPDATE api_responses SET status='cancelled',cancel_requested=1 WHERE id=NEW.id; END")
+        .execute(&pool).await.unwrap();
+    let queued: Value = create(true).await.unwrap().json().await.unwrap();
+    let cancelled = terminal_history(&store, queued["id"].as_str().unwrap()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store
+                .request_record(&cancelled.id)
+                .await
+                .unwrap()
+                .is_some_and(|row| row.status == "cancelled")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let cancelled = store.response(1, &cancelled.id).await.unwrap().unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(cancelled.input_items.is_empty());
+    assert!(cancelled.request_json.get("input").is_none());
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn history_maps_contextual_captures_to_their_original_parts() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            reply(body["messages"][0]["content"].as_str().unwrap())
+        }),
+    );
+    let (_, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    for restore in [false, true] {
+        let address = contextual_gateway(&store, restore).await;
+        let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+        let value = uuid::Uuid::new_v4().simple().to_string();
+        let create = |parts: Value| {
+            response_request(&client, address, &key)
+                .json(
+                    &json!({"model":"chat","conversation":conversation["id"],"input":[
+                        {"type":"function_call_output","call_id":"c","output":parts}
+                    ]}),
+                )
+                .send()
+        };
+        let (left, right) = value.split_at(16);
+        let split = create(json!([{"text":format!("标记={left}")},{"text":right}]))
+            .await
+            .unwrap();
+        assert_eq!(split.status(), 400);
+        let rejected: Value = split.json().await.unwrap();
+        assert_eq!(
+            rejected["error"]["message"],
+            "request blocked by the privacy policy: email (1)"
+        );
+        let live: Value = create(json!([
+            {"type":"input_text","text":"标记="},{"type":"input_text","text":""},
+            {"type":"input_text","text":format!("{value}。")}
+        ]))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let row = terminal_history(&store, live["id"].as_str().unwrap()).await;
+        assert_eq!(row.status, "completed");
+        let parts = &row.input_items[0]["output"];
+        assert_eq!(parts[0]["text"], "标记=");
+        assert_eq!(parts[1]["text"], "");
+        let protected = parts[2]["text"].as_str().unwrap();
+        assert!(protected.starts_with('<') && protected.ends_with('。'));
+        assert!(!protected.contains(&value));
+        assert!(!row.request_json.to_string().contains(&value));
+        assert!(row.output_items[0]["content"][0]["text"] == format!("标记={protected}"));
+        assert_eq!(live["output"].to_string().contains(&value), restore);
+        let saved = store
+            .conversation_items(1, conversation["id"].as_str().unwrap(), 10, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(!json!(saved).to_string().contains(&value));
+        let (input, output) = store.request_bodies(&row.id).await.unwrap().unwrap();
+        assert!(!input.contains(&value) && !output.unwrap().contains(&value));
+    }
+}
+
+#[tokio::test]
+async fn segmented_prompts_and_native_tool_results_protect_unlabelled_echoes() {
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(|Json(body): Json<Value>| async move {
+            let echo = if let Some(prompt) = body["instructions"].as_str() {
+                prompt.strip_prefix("折行=\n").unwrap()
+            } else {
+                body["input"][0]["output"][1]["text"].as_str().unwrap()
+            };
+            assert!(echo.starts_with("<email_"));
+            Json(json!({"id":"up","model":"upstream-model","status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":echo}]}
+            ]}))
+        }),
+    );
+    let (_, store, key, _directory) =
+        gateway_for(upstream, ProviderProtocol::OpenAIResponsesOnly).await;
+    let client = reqwest::Client::new();
+    for restore in [false, true] {
+        let address = contextual_gateway(&store, restore).await;
+        for persistent in [false, true] {
+            let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+            let value = uuid::Uuid::new_v4().simple().to_string();
+            let mut body = json!({"model":"chat","conversation":conversation["id"],"input":[
+                {"role":"developer","content":[{"type":"input_text","text":"折行="},
+                                               {"type":"input_text","text":value}]},
+                {"role":"user","content":"go"}
+            ]});
+            if persistent {
+                body["input"][0] = json!({"type":"function_call_output","call_id":"c","output":[
+                    {"type":"input_text","text":"标记="},{"type":"input_text","text":value}
+                ]});
+                body["tools"] = json!([{"type":"clock"}]);
+                body["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});
+            }
+            let live: Value = response_request(&client, address, &key)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let row = terminal_history(&store, live["id"].as_str().unwrap()).await;
+            assert_eq!(row.status, "completed");
+            let field = if persistent { "output" } else { "content" };
+            let marker = row.input_items[0][field][1]["text"].as_str().unwrap();
+            assert!(marker.starts_with("<email_"));
+            assert_eq!(row.output_items[0]["content"][0]["text"], marker);
+            assert_eq!(
+                live["output"][0]["content"][0]["text"],
+                if restore { value.as_str() } else { marker }
+            );
+            let record = store.request_record(&row.id).await.unwrap().unwrap();
+            assert_eq!(
+                record.privacy,
+                Some(json!({"decision":"redact","findings":{"email":1}}))
+            );
+            let items = store
+                .conversation_items(1, conversation["id"].as_str().unwrap(), 10, false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert!(
+                !json!([row.request_json, row.input_items, row.response_json, items])
+                    .to_string()
+                    .contains(&value)
+            );
+            let (input, output) = store.request_bodies(&row.id).await.unwrap().unwrap();
+            assert!(!input.contains(&value) && !output.unwrap().contains(&value));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restored_values_matching_protocol_fields_do_not_fail_streams() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            let (mode, marker) = prompt.split_once("标记=").unwrap();
+            assert!(marker.starts_with("<email_"));
+            let text = if mode == "echo" { marker } else { "ok" };
+            let chunk =
+                json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let (_, store, key, _directory) = gateway(upstream).await;
+    let address = contextual_gateway(&store, true).await;
+    let client = reqwest::Client::new();
+    for (input, expected) in [
+        ("标记=status", "ok"),
+        ("标记=msg_", "ok"),
+        ("标记=disabled", "ok"),
+        ("标记=auto", "ok"),
+        ("echo标记=completed", "completed"),
+        ("echo标记=disabled", "disabled"),
+    ] {
+        let response = response_request(&client, address, &key)
+            .json(&json!({"model":"chat","stream":true,"input":input}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let events = response_events(&response.text().await.unwrap());
+        let end = events.last().unwrap();
+        assert_eq!(end["type"], "response.completed");
+        assert_eq!(end["response"]["output"][0]["content"][0]["text"], expected);
+        let item_id = end["response"]["output"][0]["id"].as_str().unwrap();
+        assert!(item_id.starts_with("msg_"));
+        assert_eq!(end["response"]["truncation"], "disabled");
+        assert_eq!(end["response"]["tool_choice"], "auto");
+        let row = terminal_history(&store, end["response"]["id"].as_str().unwrap()).await;
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.stream_events.len(), events.len());
+        assert_eq!(
+            row.stream_events.last().unwrap()["type"],
+            "response.completed"
+        );
+        let saved = row.output_items[0]["content"][0]["text"].as_str().unwrap();
+        if expected == "ok" {
+            assert_eq!(saved, expected);
+            assert_eq!(row.stream_events, events);
+        } else {
+            assert!(saved.starts_with("<email_"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restored_tool_keys_and_data_uris_cannot_enter_stream_history() {
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            let (mode, placeholder) = text.split_once("标记=").unwrap();
+            assert!(placeholder.starts_with('<'));
+            let arguments = if mode == "field" {
+                json!({(placeholder):1})
+            } else {
+                json!({"text":format!("data:,{placeholder}")})
+            };
+            let delta = json!({"tool_calls":[{"index":0,"id":"call_a","type":"function",
+                "function":{"name":"label","arguments":arguments.to_string()}}]});
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let (_, store, key, _directory) = gateway(upstream).await;
+    let address = contextual_gateway(&store, true).await;
+    let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+    for mode in ["field", "uri"] {
+        let value = uuid::Uuid::new_v4().simple().to_string();
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(
+                &json!({"model":"chat","stream":true,"conversation":conversation["id"],
+                "input":format!("{mode}标记={value}")}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let live = response_events(&response.text().await.unwrap());
+        let start = &live[0]["response"];
+        let end = live.last().unwrap();
+        assert!(live.iter().any(
+            |event| event["type"] == "response.function_call_arguments.delta"
+                && event["delta"].as_str().unwrap().contains(&value)
+        ));
+        assert_eq!(end["type"], "response.failed");
+        assert_eq!(end["response"]["created_at"], start["created_at"]);
+        let row = terminal_history(&store, start["id"].as_str().unwrap()).await;
+        assert_eq!(row.status, "failed");
+        assert!(row.output_items.is_empty());
+        assert_eq!(row.stream_events.len(), 1);
+        assert!(!row.stream_events[0].to_string().contains(&value));
+        assert!(!row.response_json.unwrap().to_string().contains(&value));
+        let (input, output) = store.request_bodies(&row.id).await.unwrap().unwrap();
+        assert!(!input.contains(&value) && !output.unwrap().contains(&value));
+    }
+    assert!(
+        store
+            .conversation_items(1, conversation["id"].as_str().unwrap(), 10, false, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn redacted_replay_keeps_sequences_and_protects_split_deltas() {
+    let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+        let chunks = [
+            json!({"content":"先 amber-"}),
+            json!({"content":"note ✓"}),
+            json!({"tool_calls":[{"index":0,"id":"call_a","function":{"name":"label","arguments":"{\"text\":\"amber-"}}]}),
+            json!({"tool_calls":[{"index":0,"function":{"arguments":"\\u006eote\"}"}}]}),
+        ];
+        let mut body = String::new();
+        for delta in chunks {
+            body.push_str(&format!("data: {}\n\n", json!({"choices":[{"delta":delta,"finish_reason":null}]})));
+        }
+        body.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+        axum::response::Response::builder().header("content-type","text/event-stream")
+            .body(axum::body::Body::from(body)).unwrap()
+    }));
+    let (_, store, key, _directory) = gateway(upstream).await;
+    let address = history_gateway(&store, "redact", true).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/responses");
+    let live = response_events(
+        &client
+            .post(&url)
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","input":"go","stream":true,"instructions":"amber-note"}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    );
+    let id = live[0]["response"]["id"].as_str().unwrap();
+    let replay = response_events(
+        &client
+            .get(format!("{url}/{id}?stream=true"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(live.last().unwrap()["type"], "response.completed");
+    assert_eq!(live.len(), replay.len());
+    for (original, stored) in live.iter().zip(&replay) {
+        assert_eq!(original["sequence_number"], stored["sequence_number"]);
+        assert_eq!(original["type"], stored["type"]);
+    }
+    let join = |events: &[Value], kind: &str| {
+        events
+            .iter()
+            .filter(|event| event["type"] == kind)
+            .map(|event| event["delta"].as_str().unwrap())
+            .collect::<String>()
+    };
+    assert_eq!(join(&live, "response.output_text.delta"), "先 amber-note ✓");
+    let text = join(&replay, "response.output_text.delta");
+    let arguments: Value =
+        serde_json::from_str(&join(&replay, "response.function_call_arguments.delta")).unwrap();
+    let marker = arguments["text"].as_str().unwrap();
+    assert!(marker.starts_with("<account_"));
+    assert_eq!(text, format!("先 {marker} ✓"));
+    assert!(!json!(replay).to_string().contains("amber-note"));
+    let row = terminal_history(&store, id).await;
+    assert_eq!(row.stream_events, replay);
+    assert_eq!(row.output_items[0]["content"][0]["text"], text);
+    let (_, log) = store.request_bodies(&row.id).await.unwrap().unwrap();
+    assert!(!log.unwrap().contains("amber-note"));
 }

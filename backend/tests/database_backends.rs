@@ -983,12 +983,17 @@ async fn backend_contract(backend: Backend) {
         .await
         .unwrap();
     assert_eq!(conversation["object"].as_str(), Some("conversation"));
+    assert!(conversation["created_at"].as_i64().unwrap() > 0);
     let conversation_id = conversation["id"].as_str().unwrap().to_string();
-    let loaded_conversation = store
+    let loaded_conversation = reopened
         .conversation(client.id, &conversation_id)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        loaded_conversation["created_at"],
+        conversation["created_at"]
+    );
     assert_eq!(
         loaded_conversation["metadata"]["topic"].as_str(),
         Some("contract")
@@ -1029,6 +1034,13 @@ async fn backend_contract(backend: Backend) {
         Some(large.as_str())
     );
 
+    assert_eq!(
+        reopened
+            .conversation_items(client.id, &conversation_id, 10, false, Some("unknown"))
+            .await
+            .unwrap_err(),
+        "invalid conversation item cursor"
+    );
     // The persisted ID must resolve to the same cursor on another connection.
     let after = reopened
         .conversation_items(client.id, &conversation_id, 10, false, Some(&first_item_id))
@@ -1314,6 +1326,35 @@ async fn backend_contract(backend: Backend) {
     let side = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .connect(&backend.url())
+        .await
+        .unwrap();
+    // Expired terminal responses have no request-log parent to cascade from.
+    sqlx::query("UPDATE api_responses SET created_at='2020-01-01T08:00:00+08:00' WHERE id='resp_contract_background'")
+        .execute(&side).await.unwrap();
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    store
+        .enforce_retention(&sepia_gateway::events::Events::new())
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .response(client.id, "resp_contract_background")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .response(client.id, "resp_contract_foreground")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    store
+        .set_setting("body_retention_days", &json!(0))
         .await
         .unwrap();
     let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);

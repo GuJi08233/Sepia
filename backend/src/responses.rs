@@ -88,6 +88,76 @@ pub(crate) fn encode_persistent_request(
     Ok(body)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InstructionSource {
+    Instructions,
+    Content(usize),
+    Part(usize, usize),
+}
+
+/// Mirror OpenAI decoding, including the newline between messages and
+/// between text blocks. Media contributes no text, even if it has a caption.
+pub(crate) fn folded_instructions(
+    body: &Value,
+    mut record: impl FnMut(InstructionSource, std::ops::Range<usize>),
+) -> String {
+    let mut folded = String::new();
+    let mut first = true;
+    let mut append = |source, text: &str| {
+        if !first {
+            folded.push('\n');
+        }
+        first = false;
+        let start = folded.len();
+        folded.push_str(text);
+        record(source, start..folded.len());
+    };
+    if let Some(text) = body["instructions"].as_str() {
+        append(InstructionSource::Instructions, text);
+    }
+    if let Some(items) = body["input"].as_array() {
+        for (i, item) in items.iter().enumerate() {
+            if item["type"].as_str().unwrap_or("message") != "message"
+                || !matches!(item["role"].as_str(), Some("system" | "developer"))
+            {
+                continue;
+            }
+            if let Some(parts) = item["content"].as_array() {
+                let mut has_text = false;
+                for (j, part) in parts.iter().enumerate() {
+                    if matches!(
+                        part["type"].as_str(),
+                        Some("input_image" | "input_file" | "input_audio")
+                    ) {
+                        continue;
+                    }
+                    has_text = true;
+                    append(
+                        InstructionSource::Part(i, j),
+                        part["text"].as_str().unwrap_or(""),
+                    );
+                }
+                if has_text {
+                    continue;
+                }
+            }
+            // A message with no text blocks still contributes one empty line.
+            append(
+                InstructionSource::Content(i),
+                item["content"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    folded
+}
+
+pub(crate) fn estimate_persistent_input(body: &Value, request: &ChatRequest) -> i64 {
+    // Count protected native instructions and the hook's final top-level
+    // instructions together, before rounding the combined input estimate.
+    let system = folded_instructions(body, |_, _| {});
+    crate::strategy::estimate_tokens(Some(&system), &request.messages)
+}
+
 pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, ResponseContext), String> {
     let root = value
         .as_object()
@@ -260,8 +330,8 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
             chat.insert(name.into(), value.clone());
         }
     }
+    let persistent = persistent_reasoning(&value);
     if let Some(tools) = root.get("tools").and_then(Value::as_array) {
-        let persistent = persistent_reasoning(&value);
         let converted = tools.iter().filter(|tool| !persistent || tool["type"] != "clock").map(|tool| {
             let tool = tool.as_object().ok_or("tools must be objects")?;
             if tool.get("type").and_then(Value::as_str) != Some("function") { return Err("only function tools are supported by chat providers".into()); }
@@ -329,6 +399,11 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
     }
     let mut request = decode_chat_request(Protocol::OpenAI, Value::Object(chat), None)?;
     request.source_protocol = Protocol::OpenAIResponses;
+    if persistent {
+        // Native system/developer messages stay in input. An incremental
+        // hook must see only the instructions it can actually replace.
+        request.system = instructions.clone();
+    }
     for (index, item) in reasoning_items {
         request.messages[index].responses_reasoning = Some(item);
     }
@@ -407,10 +482,49 @@ pub fn output_items(response: &ChatResponse) -> Vec<Value> {
     output
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResponseTimes {
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+impl ResponseTimes {
+    pub fn new(created_at: i64) -> Self {
+        Self {
+            created_at,
+            completed_at: None,
+        }
+    }
+
+    pub fn finish(mut self, reason: FinishReason, now: i64) -> Self {
+        if matches!(reason, FinishReason::Stop | FinishReason::ToolUse) {
+            self.completed_at.get_or_insert(now.max(self.created_at));
+        } else {
+            self.completed_at = None;
+        }
+        self
+    }
+}
+
 pub fn response_object(
     response: &ChatResponse,
     context: Option<&ResponseContext>,
     in_progress: bool,
+) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    response_object_at(
+        response,
+        context,
+        in_progress,
+        ResponseTimes::new(now).finish(response.finish_reason, now),
+    )
+}
+
+pub(crate) fn response_object_at(
+    response: &ChatResponse,
+    context: Option<&ResponseContext>,
+    in_progress: bool,
+    times: ResponseTimes,
 ) -> Value {
     let reason = response.finish_reason;
     let status = if in_progress {
@@ -427,7 +541,7 @@ pub fn response_object(
         .cloned()
         .unwrap_or_default();
     json!({
-        "id":format!("resp_{}",response.id),"object":"response","created_at":original.get("created_at").cloned().unwrap_or(json!(0)),"completed_at":if in_progress { Value::Null } else { json!(0) },"status":status,
+        "id":format!("resp_{}",response.id),"object":"response","created_at":times.created_at,"completed_at":if status == "completed" {times.completed_at} else {None},"status":status,
         "error":if reason == FinishReason::Other && !in_progress { json!({"code":"server_error","message":"Upstream response failed"}) } else { Value::Null },
         "incomplete_details":if matches!(reason, FinishReason::Length | FinishReason::ContentFilter) && !in_progress { json!({"reason": response.native_incomplete_reason.as_deref().unwrap_or(if reason == FinishReason::Length { "max_output_tokens" } else { "content_filter" })}) } else { Value::Null },
         "instructions":context.and_then(|context| context.instructions.as_ref()).map(|value| json!(value)).unwrap_or(Value::Null),"max_output_tokens":original.get("max_output_tokens").cloned().unwrap_or(Value::Null),"max_tool_calls":original.get("max_tool_calls").cloned().unwrap_or(Value::Null),
@@ -456,6 +570,7 @@ struct Call {
 }
 
 pub struct StreamEncoder {
+    times: ResponseTimes,
     id: String,
     model: String,
     text: String,
@@ -486,6 +601,7 @@ impl StreamEncoder {
             model,
             context,
             crate::stream_capture::ResponseBudget::new(),
+            ResponseTimes::new(chrono::Utc::now().timestamp()),
         )
     }
     pub(crate) fn with_budget(
@@ -493,8 +609,10 @@ impl StreamEncoder {
         model: String,
         context: Option<ResponseContext>,
         budget: crate::stream_capture::ResponseBudget,
+        times: ResponseTimes,
     ) -> Self {
         Self {
+            times,
             id,
             model,
             text: String::new(),
@@ -556,7 +674,7 @@ impl StreamEncoder {
         response.cached_tokens = self.cached_tokens;
         response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
-        response_object(&response, context, in_progress)
+        response_object_at(&response, context, in_progress, self.times)
     }
     fn content(&self) -> Vec<ContentBlock> {
         let mut content = BTreeMap::new();
@@ -667,18 +785,10 @@ impl StreamEncoder {
             output.push_str(&self.frame("response.output_item.done", json!({"output_index":call.output_index,"item":{"id":format!("fc_{}_{}",self.id,call.output_index),"type":"function_call","status":"completed","call_id":call.id,"name":call.name,"arguments":call.arguments}})));
         }
         self.finished = true;
-        let mut response = ChatResponse::from_content(
-            self.id.clone(),
-            self.model.clone(),
-            self.content(),
-            reason,
-            self.input_tokens,
-            self.output_tokens,
-        );
-        response.cached_tokens = self.cached_tokens;
-        response.cache_write_tokens = self.cache_write_tokens;
-        response.reasoning_tokens = self.reasoning_tokens;
-        let response = response_object(&response, self.context.as_ref(), false);
+        if self.times.completed_at.is_none() {
+            self.times = self.times.finish(reason, chrono::Utc::now().timestamp());
+        }
+        let response = self.response(reason, false, self.context.as_ref());
         let event = match reason {
             FinishReason::Stop | FinishReason::ToolUse => "response.completed",
             FinishReason::Length | FinishReason::ContentFilter => "response.incomplete",
@@ -776,5 +886,88 @@ impl StreamEncoder {
             }
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_instructions_preserve_hook_append_override_and_clear() {
+        for top in [Some("top"), None] {
+            let (request, context) = decode_request_with_context(json!({
+                "model":"chat","instructions":top,"tools":[{"type":"clock"}],
+                "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+                "input":[{"role":"system","content":"first"},{"role":"developer","content":"second"},
+                         {"role":"user","content":"go"}]
+            }))
+            .unwrap();
+            let mut hook = crate::plugin::request_json(&request);
+            let system = hook["system"].as_str();
+            assert_eq!(system, top);
+            let appended = format!("{}!", system.unwrap_or_default());
+            for edit in [Some(appended.as_str()), Some("override"), None] {
+                hook["system"] = json!(edit);
+                let edited = crate::plugin::apply_request(&request, &hook).unwrap();
+                let body = encode_persistent_request(&edited, &context).unwrap();
+                assert_eq!(body.get("instructions"), edit.map(Value::from).as_ref());
+                assert_eq!(body["input"], context.original["input"]);
+                let expected =
+                    edit.map_or(0, |top| top.len() + 1) + "first\nsecond".len() + "go".len();
+                assert_eq!(
+                    estimate_persistent_input(&body, &edited),
+                    expected.div_ceil(4) as i64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_prompt_estimate_matches_decoded_instructions_once() {
+        let mut body = json!({
+            "model":"chat","input":[
+                {"role":"system","content":"x".repeat(3995)},
+                {"role":"developer","content":[
+                    {"type":"input_text","text":"中"},
+                    {"type":"input_image","image_url":"image","text":"unused"},
+                    {"type":"input_text","text":""}
+                ]},
+                {"role":"user","content":"y"}
+            ]
+        });
+        let chat = decode_request(body.clone()).unwrap();
+        assert_eq!(chat.system.as_ref().unwrap().len(), 4000);
+        body["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});
+        body["tools"] = json!([{"type":"clock"}]);
+        let (request, context) = decode_request_with_context(body).unwrap();
+        assert!(request.system.is_none());
+        let mut native = encode_persistent_request(&request, &context).unwrap();
+        assert_eq!(
+            folded_instructions(&native, |_, _| {}),
+            chat.system.unwrap()
+        );
+        assert_eq!(estimate_persistent_input(&native, &request), 1001);
+        native["input"][0]["content"] = "x".into();
+        assert_eq!(estimate_persistent_input(&native, &request), 2);
+    }
+
+    #[test]
+    fn only_success_has_a_frozen_completion_time() {
+        let times = ResponseTimes::new(100);
+        for reason in [FinishReason::Stop, FinishReason::ToolUse] {
+            assert_eq!(times.finish(reason, 99).completed_at, Some(100));
+            assert_eq!(
+                times.finish(reason, 107).finish(reason, 108).completed_at,
+                Some(107)
+            );
+        }
+        for reason in [
+            FinishReason::Other,
+            FinishReason::Length,
+            FinishReason::ContentFilter,
+        ] {
+            assert_eq!(times.finish(reason, 107).completed_at, None);
+        }
     }
 }

@@ -41,6 +41,24 @@ fn with_response_id(mut value: Value) -> Value {
     }
     value
 }
+fn completed_at(stored: &StoredResponse) -> Option<i64> {
+    stored.response_json.as_ref()?["completed_at"]
+        .as_i64()
+        .filter(|time| stored.status == "completed" && *time > 0 && *time >= stored.created_at)
+}
+
+fn public_response(stored: StoredResponse) -> Value {
+    let completion = completed_at(&stored);
+    let Some(mut value) = stored.response_json else {
+        return placeholder(&stored);
+    };
+    if value.is_object() {
+        value["created_at"] = stored.created_at.into();
+        value["completed_at"] = json!(completion);
+    }
+    with_response_id(value)
+}
+
 fn terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "incomplete")
 }
@@ -159,25 +177,24 @@ pub async fn create_response(
         return error(StatusCode::BAD_REQUEST, message);
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let id_for_task = id.clone();
-    let background_inbound = crate::server::InboundProtocol::OpenAIResponses;
-    let background_state = state.clone();
-    let background_headers = headers.clone();
-    let background_body = body.clone();
-    let background_peer = peer;
-    let task_client = client.clone();
-    if (store || background)
+    let created_at = chrono::Utc::now();
+    let lifecycle = crate::server::ResponseLifecycle {
+        client_key: client.id,
+        id: id.clone(),
+        created_at: created_at.timestamp(),
+        persist: store || background,
+        current_len: input.len(),
+    };
+    if lifecycle.persist
         && state
             .store
-            .create_response(
-                client.id,
-                &response_id(&id),
-                &model,
+            .reserve_response_at(
+                created_at,
+                &lifecycle,
                 background,
                 conversation,
                 previous,
-                &body,
-                &input,
+                store,
             )
             .await
             .is_err()
@@ -191,9 +208,10 @@ pub async fn create_response(
     // its first usable output, before the streaming body owns a guard.
     let response_guard = crate::relay::ResponseGuard::new(
         state.store.clone(),
-        (store || background).then(|| (client.id, id.clone())),
+        lifecycle.persist.then(|| (client.id, id.clone())),
     );
     if background {
+        let background_state = state.clone();
         {
             let mut tasks = state.response_tasks.lock().unwrap();
             let cleanup = ResponseTaskGuard {
@@ -204,47 +222,32 @@ pub async fn create_response(
             let task = tokio::spawn(async move {
                 let _activity = activity;
                 let _cleanup = cleanup;
-                let _ = background_state
-                    .store
-                    .response_status(task_client.id, &response_id(&id_for_task), "in_progress")
-                    .await;
-                if let Some(stored) = background_state
-                    .store
-                    .response(task_client.id, &response_id(&id_for_task))
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    let mut progress = placeholder(&stored);
-                    progress["status"] = "in_progress".into();
-                    let _ = background_state
+                if !matches!(
+                    background_state
                         .store
-                        .update_response_json(
-                            task_client.id,
-                            &response_id(&id_for_task),
-                            "in_progress",
-                            &progress,
-                        )
+                        .start_response(lifecycle.client_key, &lifecycle.id)
+                        .await,
+                    Ok(true)
+                ) {
+                    response_guard
+                        .finish_admission(StatusCode::INTERNAL_SERVER_ERROR)
                         .await;
+                    return;
                 }
                 let response = crate::server::relay(
                     background_state,
-                    background_headers,
-                    background_inbound,
-                    background_peer,
-                    background_body,
-                    Some(crate::server::ResponseLifecycle {
-                        client_key: task_client.id,
-                        id: id_for_task,
-                        input_items: input,
-                    }),
+                    headers,
+                    crate::server::InboundProtocol::OpenAIResponses,
+                    peer,
+                    body,
+                    Some(lifecycle),
                 )
                 .await;
                 response_guard.finish_admission(response.status()).await;
             });
             tasks.insert(id.clone(), task);
         }
-        let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":0,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
+        let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":created_at.timestamp(),"completed_at":null,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
         return Json(value).into_response();
     }
     let response = crate::server::relay(
@@ -253,11 +256,7 @@ pub async fn create_response(
         crate::server::InboundProtocol::OpenAIResponses,
         peer,
         body,
-        Some(crate::server::ResponseLifecycle {
-            client_key: client.id,
-            id,
-            input_items: input,
-        }),
+        Some(lifecycle),
     )
     .await;
     response_guard.finish_admission(response.status()).await;
@@ -293,9 +292,10 @@ pub async fn get_response(
         let after = query
             .get("starting_after")
             .and_then(|value| value.parse::<u64>().ok());
+        let completed_at = json!(completed_at(&stored));
         let body = stored
             .stream_events
-            .iter()
+            .into_iter()
             .filter(|event| {
                 after.is_none_or(|after| {
                     event["sequence_number"]
@@ -303,7 +303,15 @@ pub async fn get_response(
                         .is_some_and(|sequence| sequence > after)
                 })
             })
-            .map(|event| {
+            .map(|mut event| {
+                if let Some(value) = event.get_mut("response").filter(|value| value.is_object()) {
+                    value["created_at"] = stored.created_at.into();
+                    value["completed_at"] = if value["status"] == "completed" {
+                        completed_at.clone()
+                    } else {
+                        Value::Null
+                    };
+                }
                 format!(
                     "event: {}\ndata: {}\n\n",
                     event
@@ -319,10 +327,7 @@ pub async fn get_response(
             .body(axum::body::Body::from(body))
             .unwrap();
     }
-    match stored.response_json {
-        Some(value) => Json(with_response_id(value)).into_response(),
-        None => Json(placeholder(&stored)).into_response(),
-    }
+    Json(public_response(stored)).into_response()
 }
 pub async fn cancel_response(
     State(state): State<AppState>,
@@ -355,29 +360,19 @@ pub async fn cancel_response(
             .request_response_cancel(client.id, &response_id(&id))
             .await
         {
-            Ok(true) => {
-                let task = state
-                    .response_tasks
-                    .lock()
-                    .unwrap()
-                    .remove(&response_id(&id));
-                if let Some(task) = task {
-                    task.abort();
-                    let _ = task.await;
+            Ok(cancelled) => {
+                if cancelled {
+                    let task = state
+                        .response_tasks
+                        .lock()
+                        .unwrap()
+                        .remove(&response_id(&id));
+                    if let Some(task) = task {
+                        task.abort();
+                        let _ = task.await;
+                    }
                 }
-                // The guarded UPDATE already persisted status='cancelled' (and
-                // the JSON status when a body exists); reflect it in the reply.
-                let mut value = stored
-                    .response_json
-                    .clone()
-                    .unwrap_or_else(|| placeholder(&stored));
-                value["status"] = "cancelled".into();
-                return Json(with_response_id(value)).into_response();
-            }
-            Ok(false) => {
-                // The response reached a terminal state between the read and
-                // the guarded cancel; report the persisted outcome, never
-                // 'cancelled'.
+                // Read the winning terminal snapshot after the guarded update.
                 match state.store.response(client.id, &response_id(&id)).await {
                     Ok(Some(current)) => current,
                     Ok(None) => return error(StatusCode::NOT_FOUND, "response not found"),
@@ -399,11 +394,7 @@ pub async fn cancel_response(
             }
         }
     };
-    let value = current
-        .response_json
-        .clone()
-        .unwrap_or_else(|| placeholder(&current));
-    Json(with_response_id(value)).into_response()
+    Json(public_response(current)).into_response()
 }
 pub async fn input_items(
     State(state): State<AppState>,
@@ -634,7 +625,13 @@ pub async fn list_conversation_items(
             Json(json!({"object":"list","data":data,"has_more":has_more,"first_id":first_id,"last_id":last_id})).into_response()
         }
         Ok(None) => error(StatusCode::NOT_FOUND, "conversation not found"),
-        Err(message) if message == crate::response_store::AMBIGUOUS_CONVERSATION_ITEM => {
+        Err(message)
+            if matches!(
+                message.as_str(),
+                crate::response_store::AMBIGUOUS_CONVERSATION_ITEM
+                    | crate::response_store::INVALID_CONVERSATION_CURSOR
+            ) =>
+        {
             error(StatusCode::BAD_REQUEST, message)
         }
         Err(_) => error(
@@ -707,7 +704,7 @@ async fn authorize(
     }
 }
 fn placeholder(stored: &StoredResponse) -> Value {
-    json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":0,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":true,"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
+    json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":stored.created_at,"completed_at":null,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":stored.request_json["store"].as_bool().unwrap_or(true),"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
 }
 pub fn router(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()

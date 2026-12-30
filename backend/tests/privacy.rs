@@ -611,7 +611,13 @@ async fn responses_assistant_file_logs_checked_bodies_after_chat_fallback() {
             continue;
         }
         let (request, response) = bodies.unwrap();
-        assert!(response.unwrap().contains(text));
+        let response = response.unwrap();
+        if text == "hello" {
+            assert!(response.contains(text));
+        } else {
+            assert!(response.contains("<email_"));
+            assert!(!response.contains(text));
+        }
         assert!(
             !request.is_empty(),
             "missing request body after Chat fallback"

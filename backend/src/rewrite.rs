@@ -225,6 +225,88 @@ pub fn merge(provider: &RewriteConfig, route: &RewriteConfig) -> RewriteConfig {
     }
 }
 
+struct PromptRewriter<'a>(Vec<(Regex, &'a str)>);
+
+impl<'a> PromptRewriter<'a> {
+    fn new(rules: &'a [PromptReplaceRule]) -> Self {
+        Self(
+            rules
+                .iter()
+                .filter_map(|rule| {
+                    compile(&rule.pattern)
+                        .ok()
+                        .map(|re| (re, rule.replacement.as_str()))
+                })
+                .collect(),
+        )
+    }
+
+    fn apply(&self, text: &mut String) {
+        for (pattern, replacement) in &self.0 {
+            // Match against the whole string to preserve anchors and captures.
+            // Skip any match that would split or consume a privacy placeholder.
+            let mut result = String::new();
+            let mut copied = 0;
+            {
+                let mut protected = crate::privacy::placeholder_ranges(text).peekable();
+                for captures in pattern.captures_iter(text) {
+                    let matched = captures.get(0).unwrap();
+                    while protected
+                        .peek()
+                        .is_some_and(|range| range.end <= matched.start())
+                    {
+                        protected.next();
+                    }
+                    if protected
+                        .peek()
+                        .is_some_and(|range| range.start < matched.end())
+                    {
+                        continue;
+                    }
+                    result.push_str(&text[copied..matched.start()]);
+                    captures.expand(replacement, &mut result);
+                    copied = matched.end();
+                }
+            }
+            result.push_str(&text[copied..]);
+            *text = result;
+        }
+    }
+}
+
+pub(crate) fn apply_persistent_prompt(body: &mut Value, rules: &[PromptReplaceRule]) {
+    if rules.is_empty() {
+        return;
+    }
+    let rewrite = PromptRewriter::new(rules);
+    if let Some(Value::String(text)) = body.get_mut("instructions") {
+        rewrite.apply(text);
+    }
+    let Some(Value::Array(items)) = body.get_mut("input") else {
+        return;
+    };
+    for item in items {
+        if item.get("type").is_some_and(|kind| kind != "message")
+            || !matches!(item["role"].as_str(), Some("system" | "developer"))
+        {
+            continue;
+        }
+        match item.get_mut("content") {
+            Some(Value::String(text)) => rewrite.apply(text),
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    if matches!(part["type"].as_str(), Some("input_text" | "output_text"))
+                        && let Some(Value::String(text)) = part.get_mut("text")
+                    {
+                        rewrite.apply(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Apply system-only prompt rewriting to the shared request model. The
 /// `system` field and any `Role::System` messages are rewritten; all other
 /// roles pass through untouched. Both `Message.text` and its `Text` content
@@ -233,35 +315,18 @@ pub fn apply_prompt(request: &mut ChatRequest, rules: &[PromptReplaceRule]) {
     if rules.is_empty() {
         return;
     }
-    let compiled: Vec<(Regex, &str)> = rules
-        .iter()
-        .filter_map(|rule| {
-            compile(&rule.pattern)
-                .ok()
-                .map(|re| (re, rule.replacement.as_str()))
-        })
-        .collect();
-    if compiled.is_empty() {
-        return;
-    }
-    let rewrite = |text: &str| -> String {
-        let mut current = text.to_string();
-        for (re, replacement) in &compiled {
-            current = re.replace_all(&current, *replacement).into_owned();
-        }
-        current
-    };
-    if let Some(system) = &request.system {
-        request.system = Some(rewrite(system));
+    let rewrite = PromptRewriter::new(rules);
+    if let Some(system) = &mut request.system {
+        rewrite.apply(system);
     }
     for message in &mut request.messages {
         if message.role != Role::System {
             continue;
         }
-        message.text = rewrite(&message.text);
+        rewrite.apply(&mut message.text);
         for block in &mut message.content {
             if let ContentBlock::Text(text) = block {
-                *text = rewrite(text);
+                rewrite.apply(text);
             }
         }
     }
@@ -619,6 +684,46 @@ mod tests {
         assert_eq!(request.messages[0].content[0].as_text(), Some("public dev"));
         assert_eq!(request.messages[1].text, "secret user");
         assert_eq!(request.messages[2].text, "secret assistant");
+    }
+
+    #[test]
+    fn persistent_rewrites_only_native_system_text_and_protects_placeholders() {
+        let placeholder = format!("<email_{:016x}>", 42);
+        let mut body = json!({
+            "instructions": format!("old {placeholder} old"),
+            "input":[
+                {"role":"system","content":"old"},
+                {"type":"message","role":"developer","content":[
+                    {"type":"input_text","text":"old"},
+                    {"type":"output_text","text":"old"},
+                    {"type":"input_image","text":"old"},
+                    {"type":"input_text","text":"o"},{"type":"input_text","text":"ld"}
+                ]},
+                {"role":"user","content":"old"},
+                {"role":"assistant","content":"old"},
+                {"type":"future","role":"system","content":"old"},
+                {"type":"function_call","arguments":"old"},
+                {"type":"reasoning_deadline","note":"old"}
+            ],
+            "tools":[{"description":"old"}],"tool_choice":"old","include":["old"]
+        });
+        let mut expected = body.clone();
+        expected["instructions"] = format!("old! {placeholder} old!").into();
+        expected["input"][0]["content"] = "old!".into();
+        expected["input"][1]["content"][0]["text"] = "old!".into();
+        expected["input"][1]["content"][1]["text"] = "old!".into();
+        let rules = [
+            PromptReplaceRule {
+                pattern: "(old)".into(),
+                replacement: "$1!".into(),
+            },
+            PromptReplaceRule {
+                pattern: "old! <email|email".into(),
+                replacement: "changed".into(),
+            },
+        ];
+        apply_persistent_prompt(&mut body, &rules);
+        assert_eq!(body, expected);
     }
 
     #[test]

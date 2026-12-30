@@ -730,6 +730,79 @@ impl Store {
         Ok(affected)
     }
 
+    // Responses can outlive their request log, or have no log at all.
+    // Page by the raw database values but compare actual instants: legacy
+    // RFC3339 offsets and fractional precision are not lexically sortable.
+    async fn prune_api_responses(&self, now: chrono::DateTime<Utc>) -> Result<u64, String> {
+        const TERMINAL: &str = "status IN ('completed','incomplete','failed','cancelled')";
+        let mut cursor: Option<(String, String)> = None;
+        let mut deleted = 0;
+        loop {
+            let days = self.retention_days().await?;
+            if days == 0 {
+                break;
+            }
+            let cutoff = now - chrono::Duration::days(days as i64);
+            let after = if cursor.is_some() {
+                " AND (created_at > ? OR (created_at = ? AND id > ?))"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT id,created_at FROM api_responses WHERE {TERMINAL}{after} ORDER BY created_at,id LIMIT 100"
+            );
+            let mut query = sqlx::query_as::<_, (String, String)>(&sql);
+            if let Some((id, created_at)) = &cursor {
+                query = query.bind(created_at).bind(created_at).bind(id);
+            }
+            let mut rows = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            let last_batch = rows.len() < 100;
+            cursor = rows.last().cloned();
+            rows.retain(
+                |(_, created_at)| match chrono::DateTime::parse_from_rfc3339(created_at) {
+                    Ok(time) => time < cutoff,
+                    Err(_) => {
+                        eprintln!("retaining response with invalid creation time");
+                        false
+                    }
+                },
+            );
+            if !rows.is_empty() {
+                // Recheck both terminal state and the selected creation value
+                // in the delete. Never cascade into independent conversations.
+                let pairs = vec!["(?,?)"; rows.len()].join(",");
+                let sql = format!(
+                    "DELETE FROM api_responses WHERE {TERMINAL} AND (id,created_at) IN ({pairs})"
+                );
+                let mut query = sqlx::query(&sql);
+                for (id, created_at) in rows {
+                    query = query.bind(id).bind(created_at);
+                }
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                deleted += query
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .rows_affected();
+                tx.commit().await.map_err(|error| error.to_string())?;
+                if !last_batch {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+            if last_batch {
+                break;
+            }
+        }
+        Ok(deleted)
+    }
+
     async fn retention_days(&self) -> Result<u64, String> {
         Ok(self
             .settings()
@@ -861,10 +934,12 @@ impl Store {
         let _slot = SweepSlot(self.retention_running.clone());
         let days = self.retention_days().await?;
         let mut deleted = self.prune_requests_with(days, true).await?;
+        // Do not count a second physical row as a second logical request.
+        let responses_deleted = self.prune_api_responses(Utc::now()).await?;
         // The retention window may have changed during the request batches.
         let audit_days = self.retention_days().await?;
         deleted += self.prune_mcp_audit(audit_days, true).await?;
-        if deleted > 0 {
+        if deleted > 0 || responses_deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }
         Ok(deleted)

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct StoredResponse {
+    pub created_at: i64,
     pub id: String,
     pub model: String,
     pub status: String,
@@ -19,6 +20,12 @@ pub struct StoredResponse {
     pub cancel_requested: bool,
 }
 
+fn creation_seconds(raw: &str) -> Result<i64, String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|time| time.timestamp())
+        .map_err(|_| "invalid creation time".to_string())
+}
+
 /// Responses a worker still owns. Terminal outcomes must never be overwritten.
 const ACTIVE_STATUSES: &str = "status IN ('queued','in_progress')";
 
@@ -28,6 +35,7 @@ const ACTIVE_STATUSES: &str = "status IN ('queued','in_progress')";
 /// left untouched, matching `json_set` on a scalar/array root.
 fn response_json_with_status(
     response_json: Option<String>,
+    created_at: i64,
     status: &str,
     error: Option<Value>,
 ) -> Result<Option<String>, String> {
@@ -38,6 +46,10 @@ fn response_json_with_status(
         serde_json::from_str(&response_json).map_err(|error| error.to_string())?;
     if let Some(object) = value.as_object_mut() {
         object.insert("status".into(), Value::String(status.into()));
+        object.insert("created_at".into(), created_at.into());
+        if status != "completed" {
+            object.insert("completed_at".into(), Value::Null);
+        }
         if let Some(error) = error {
             object.insert("error".into(), error);
         }
@@ -51,7 +63,9 @@ fn response_json_with_status(
 /// Existing object bodies keep their fields and gain the failed status/error;
 /// missing or malformed bodies are rebuilt so a restart never leaves a poll
 /// placeholder without an explicit persisted error.
+#[allow(clippy::too_many_arguments)]
 fn failed_orphan_response_json(
+    created_at: Option<i64>,
     id: &str,
     model: &str,
     background: bool,
@@ -69,6 +83,8 @@ fn failed_orphan_response_json(
         && let Some(object) = value.as_object_mut()
     {
         object.insert("status".into(), "failed".into());
+        object.insert("created_at".into(), json!(created_at));
+        object.insert("completed_at".into(), Value::Null);
         object.insert("error".into(), error);
         return serde_json::to_string(&value).map_err(|error| error.to_string());
     }
@@ -81,7 +97,8 @@ fn failed_orphan_response_json(
     serde_json::to_string(&json!({
         "id": response_id,
         "object": "response",
-        "created_at": 0,
+        "created_at": created_at,
+        "completed_at": null,
         "status": "failed",
         "output": output,
         "model": model,
@@ -99,6 +116,7 @@ fn failed_orphan_response_json(
 /// Stored identifiers that are shared by historical rows cannot address a
 /// single public item; callers must report them instead of guessing a row.
 pub(crate) const AMBIGUOUS_CONVERSATION_ITEM: &str = "conversation item id is ambiguous";
+pub(crate) const INVALID_CONVERSATION_CURSOR: &str = "invalid conversation item cursor";
 
 // A deleted tail position can be reused. Persist a fresh ID with the JSON and
 // item_id on insert, reserving position-based fallbacks for historical data.
@@ -217,13 +235,112 @@ impl super::Store {
         request_json: &Value,
         input_items: &[Value],
     ) -> Result<(), String> {
-        let now = chrono::Utc::now().to_rfc3339();
+        self.insert_response_at(
+            chrono::Utc::now(),
+            client_key_id,
+            id,
+            model,
+            background,
+            conversation_id,
+            previous_response_id,
+            request_json,
+            input_items,
+        )
+        .await
+    }
+    // Reserve an addressable row before background admission. Only validated
+    // associations and flags may cross this boundary before inspection.
+    pub(crate) async fn reserve_response_at(
+        &self,
+        created_at: chrono::DateTime<chrono::Utc>,
+        lifecycle: &crate::server::ResponseLifecycle,
+        background: bool,
+        conversation: Option<&str>,
+        previous: Option<&str>,
+        store: bool,
+    ) -> Result<(), String> {
+        self.insert_response_at(
+            created_at,
+            lifecycle.client_key,
+            &lifecycle.id,
+            "",
+            background,
+            conversation,
+            previous,
+            &json!({"store":store,"background":background}),
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_response_at(
+        &self,
+        created_at: chrono::DateTime<chrono::Utc>,
+        client_key_id: i64,
+        id: &str,
+        model: &str,
+        background: bool,
+        conversation_id: Option<&str>,
+        previous_response_id: Option<&str>,
+        request_json: &Value,
+        input_items: &[Value],
+    ) -> Result<(), String> {
+        let now = created_at.to_rfc3339();
         sqlx::query("INSERT INTO api_responses (id,client_key_id,model,status,background,conversation_id,previous_response_id,request_json,input_items_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(client_key_id).bind(model).bind("queued").bind(background).bind(conversation_id).bind(previous_response_id)
             .bind(request_json.to_string()).bind(serde_json::to_string(input_items).map_err(|e| e.to_string())?).bind(&now).bind(&now)
             .execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub(crate) async fn start_response(&self, owner: i64, id: &str) -> Result<bool, String> {
+        sqlx::query("UPDATE api_responses SET status='in_progress',updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested AND status='queued'")
+            .bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(owner)
+            .execute(&self.pool).await.map(|result| result.rows_affected() == 1)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn save_response_input_if_active(
+        &self,
+        owner: i64,
+        id: &str,
+        expanded: &Value,
+        current: &[Value],
+    ) -> Result<bool, String> {
+        let model = expanded["model"].as_str().ok_or("missing response model")?;
+        let request = expanded.to_string();
+        let input = serde_json::to_string(current).map_err(|error| error.to_string())?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| error.to_string())?;
+        let lock = if self.pool.kind() == DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        // The locked state decides ownership even if MySQL reports zero
+        // changed columns. A missing reservation is a storage failure.
+        let row = sqlx::query(&format!(
+            "SELECT status,cancel_requested FROM api_responses WHERE id=? AND client_key_id=?{lock}"
+        ))
+        .bind(id)
+        .bind(owner)
+        .fetch_one(&mut tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        let active = !row.get::<bool, _>("cancel_requested")
+            && matches!(row.get::<&str, _>("status"), "queued" | "in_progress");
+        if active {
+            sqlx::query(&format!("UPDATE api_responses SET request_json=?,input_items_json=?,model=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested AND {ACTIVE_STATUSES}"))
+                .bind(request).bind(input).bind(model).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(owner)
+                .execute(&mut tx).await.map_err(|error| error.to_string())?;
+        }
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(active)
+    }
+
     pub async fn update_response(
         &self,
         client_key_id: i64,
@@ -264,6 +381,9 @@ impl super::Store {
         output_items: &[Value],
         events: &[Value],
     ) -> Result<Option<crate::database::DatabaseTransaction<'_>>, String> {
+        let response_json = response_json.to_string();
+        let output_json = serde_json::to_string(output_items).map_err(|error| error.to_string())?;
+        let events_json = serde_json::to_string(events).map_err(|error| error.to_string())?;
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -292,7 +412,7 @@ impl super::Store {
             return Ok(None);
         };
         sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=?")
-            .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
+            .bind(status).bind(response_json).bind(output_json).bind(events_json).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
             .execute(&mut transaction).await.map_err(|error| error.to_string())?;
         if matches!(status, "completed" | "incomplete")
             && let Some(conversation) = row.get::<Option<String>, _>("conversation_id")
@@ -330,6 +450,7 @@ impl super::Store {
                     .map_err(|e| e.to_string())
             };
             Ok(StoredResponse {
+                created_at: creation_seconds(row.get("created_at"))?,
                 id: row.get("id"),
                 model: row.get("model"),
                 status: row.get("status"),
@@ -370,7 +491,7 @@ impl super::Store {
             " FOR UPDATE"
         };
         let rows = sqlx::query(&format!(
-            "SELECT id,client_key_id,model,background,conversation_id,previous_response_id,response_json,output_items_json FROM api_responses WHERE NOT cancel_requested AND {ACTIVE_STATUSES} ORDER BY id LIMIT 16{lock}"
+            "SELECT id,created_at,client_key_id,model,background,conversation_id,previous_response_id,response_json,output_items_json FROM api_responses WHERE NOT cancel_requested AND {ACTIVE_STATUSES} ORDER BY id LIMIT 16{lock}"
         ))
         .fetch_all(&mut *transaction)
         .await
@@ -385,7 +506,12 @@ impl super::Store {
             let previous_response_id: Option<String> = row.get("previous_response_id");
             let response_json: Option<String> = row.get("response_json");
             let output_items_json: &str = row.get("output_items_json");
+            let created_at = creation_seconds(row.get("created_at")).ok();
+            if created_at.is_none() {
+                eprintln!("orphaned response has an invalid creation time");
+            }
             let body = failed_orphan_response_json(
+                created_at,
                 &id,
                 &model,
                 background,
@@ -444,11 +570,11 @@ impl super::Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
-        if let Some(body) = self
+        if let Some((body, created_at)) = self
             .guarded_response_json(&mut transaction, client_key_id, id, "NOT cancel_requested")
             .await?
         {
-            let body = response_json_with_status(body, status, None)?;
+            let body = response_json_with_status(body, created_at, status, None)?;
             sqlx::query("UPDATE api_responses SET status=?,response_json=?,updated_at=? WHERE id=? AND client_key_id=? AND NOT cancel_requested")
                 .bind(status).bind(body).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
                 .execute(&mut transaction).await.map_err(|error| error.to_string())?;
@@ -470,21 +596,23 @@ impl super::Store {
         client_key_id: i64,
         id: &str,
         guard: &str,
-    ) -> Result<Option<Option<String>>, String> {
+    ) -> Result<Option<(Option<String>, i64)>, String> {
         let lock = if self.pool.kind() == DatabaseKind::Sqlite {
             ""
         } else {
             " FOR UPDATE"
         };
         sqlx::query(&format!(
-            "SELECT response_json FROM api_responses WHERE id=? AND client_key_id=? AND {guard}{lock}"
+            "SELECT response_json,created_at FROM api_responses WHERE id=? AND client_key_id=? AND {guard}{lock}"
         ))
         .bind(id)
         .bind(client_key_id)
         .fetch_optional(&mut *transaction)
         .await
         .map_err(|error| error.to_string())
-        .map(|row| row.map(|row| row.get::<Option<String>, _>("response_json")))
+        ?
+        .map(|row| Ok((row.get("response_json"), creation_seconds(row.get("created_at"))?)))
+        .transpose()
     }
     async fn fail_active_response_tx(
         &self,
@@ -493,7 +621,7 @@ impl super::Store {
         id: &str,
         guard: &str,
     ) -> Result<(), String> {
-        let Some(response_json) = self
+        let Some((response_json, created_at)) = self
             .guarded_response_json(&mut *transaction, client_key_id, id, guard)
             .await?
         else {
@@ -501,6 +629,7 @@ impl super::Store {
         };
         let response_json = response_json_with_status(
             response_json,
+            created_at,
             "failed",
             Some(json!({"code": "server_error", "message": "Response stream disconnected"})),
         )?;
@@ -546,13 +675,14 @@ impl super::Store {
         id: &str,
         guard: &str,
     ) -> Result<bool, String> {
-        let Some(response_json) = self
+        let Some((response_json, created_at)) = self
             .guarded_response_json(&mut *transaction, client_key_id, id, guard)
             .await?
         else {
             return Ok(false);
         };
-        let response_json = response_json_with_status(response_json, "cancelled", None)?;
+        let response_json =
+            response_json_with_status(response_json, created_at, "cancelled", None)?;
         // TRUE keeps the boolean assignment valid on SQLite, PostgreSQL and
         // MySQL (TINYINT(1)); the guard keeps cancellation monotonic.
         let result = sqlx::query(&format!(
@@ -602,7 +732,8 @@ impl super::Store {
         items: &[Value],
     ) -> Result<Value, String> {
         let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
-        let now = chrono::Utc::now().to_rfc3339();
+        let created_at = chrono::Utc::now();
+        let now = created_at.to_rfc3339();
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         for (position, item) in items.iter().enumerate() {
@@ -610,21 +741,24 @@ impl super::Store {
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
-        Ok(json!({"id":id,"object":"conversation","created_at":0,"metadata":metadata}))
+        Ok(
+            json!({"id":id,"object":"conversation","created_at":created_at.timestamp(),"metadata":metadata}),
+        )
     }
     pub async fn conversation(
         &self,
         client_key_id: i64,
         id: &str,
     ) -> Result<Option<Value>, String> {
-        let row =
-            sqlx::query("SELECT metadata_json FROM conversations WHERE id=? AND client_key_id=?")
-                .bind(id)
-                .bind(client_key_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-        row.map(|row| Ok(json!({"id":id,"object":"conversation","created_at":0,"metadata":serde_json::from_str::<Value>(row.get("metadata_json")).map_err(|e| e.to_string())?}))).transpose()
+        let row = sqlx::query(
+            "SELECT metadata_json,created_at FROM conversations WHERE id=? AND client_key_id=?",
+        )
+        .bind(id)
+        .bind(client_key_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        row.map(|row| Ok(json!({"id":id,"object":"conversation","created_at":creation_seconds(row.get("created_at"))?,"metadata":serde_json::from_str::<Value>(row.get("metadata_json")).map_err(|e| e.to_string())?}))).transpose()
     }
     pub async fn update_conversation(
         &self,
@@ -757,7 +891,9 @@ impl super::Store {
         };
         let after_position = match after {
             Some(after) => {
-                resolve_conversation_item_id(&identities, after)?.map(|identity| identity.position)
+                let item = resolve_conversation_item_id(&identities, after)?
+                    .ok_or_else(|| INVALID_CONVERSATION_CURSOR.to_owned())?;
+                Some(item.position)
             }
             None => None,
         };

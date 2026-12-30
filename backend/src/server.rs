@@ -601,9 +601,11 @@ async fn gemini(
     .await
 }
 pub struct ResponseLifecycle {
+    pub created_at: i64,
     pub client_key: i64,
     pub id: String,
-    pub input_items: Vec<Value>,
+    pub persist: bool,
+    pub current_len: usize,
 }
 pub async fn relay(
     state: AppState,
@@ -724,10 +726,9 @@ pub async fn relay(
     // Use one policy snapshot to defer logging and inspect the request.
     // A redact policy must never log the unchecked body, even on a no-match.
     let snapshot = state.snapshots.get();
-    let defer_body_log = snapshot
-        .privacy
-        .as_ref()
-        .is_some_and(|policy| policy.action == crate::privacy::Action::Redact);
+    let defer_body_log = snapshot.privacy.as_ref().is_some_and(|policy| {
+        policy.action == crate::privacy::Action::Redact || response_state.is_some()
+    });
     if snapshot.log_bodies && !defer_body_log {
         let _ = state
             .store
@@ -748,10 +749,7 @@ pub async fn relay(
     };
     let decoded_request = match &inbound {
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
-            .map(|(request, mut context)| {
-                if let Some(lifecycle) = &response_state {
-                    context.input_items.clone_from(&lifecycle.input_items);
-                }
+            .map(|(request, context)| {
                 response_context = Some(context);
                 request
             }),
@@ -770,10 +768,19 @@ pub async fn relay(
     let persistent = response_context
         .as_ref()
         .filter(|context| crate::responses::persistent_reasoning(&context.original));
-    let _ = state
-        .store
-        .set_request_model(&request_id, &request.model)
-        .await;
+    // The audit row keeps the pre-hook model even on rejection and with
+    // store/logging disabled. Leave its reserved value empty on a match.
+    if response_context.is_none()
+        || snapshot
+            .privacy
+            .as_ref()
+            .is_none_or(|policy| policy.can_record_model(&request.model))
+    {
+        let _ = state
+            .store
+            .set_request_model(&request_id, &request.model)
+            .await;
+    }
     // Persistent reasoning runs without `reasoning.effort` by design, so it
     // is reported as its own level instead of "no thinking control".
     if let Some(effort) = gemini_thinking
@@ -785,8 +792,7 @@ pub async fn relay(
             .set_request_reasoning_effort(&request_id, &effort)
             .await;
     }
-    // The row now carries its requested model; open consoles show the
-    // in-flight card from here until the terminal outcome publishes again.
+    // Open consoles show the in-flight card until the terminal outcome.
     state.announce_request();
     if path.is_some_and(|p| p.1) {
         request.stream = true;
@@ -820,6 +826,7 @@ pub async fn relay(
     // map stays in this handler's memory.
     let mut redactions: Vec<crate::privacy::Redaction> = Vec::new();
     let mut privacy_warning = None;
+    let mut history_privacy = None;
     if let Some(policy) = &snapshot.privacy {
         let key = crate::privacy::placeholder_key(&state.keys.backup_master_key());
         let outcome = if let Some(body) = &mut persistent_body {
@@ -857,23 +864,99 @@ pub async fn relay(
             crate::privacy::Decision::Redact => redactions = outcome.redactions,
             crate::privacy::Decision::Allow => {}
         }
-        if snapshot.log_bodies && defer_body_log {
-            // Responses cannot re-encode assistant files that Chat can carry.
-            // Build every log format from the same privacy-checked request; a
-            // persistent request logs its protected native body as sent.
-            let body = if let Some(body) = &persistent_body {
-                body.to_string()
-            } else {
-                crate::protocol::encode_request(inbound_protocol, &request, &request.model)
-                    .or_else(|_| {
-                        crate::protocol::encode_request(Protocol::OpenAI, &request, &request.model)
-                    })
-                    .unwrap_or_else(|_| crate::plugin::request_json(&request))
-                    .to_string()
-            };
+        if policy.action != crate::privacy::Action::Warn
+            && response_state
+                .as_ref()
+                .is_some_and(|state| state.persist || snapshot.log_bodies)
+        {
+            history_privacy = Some(crate::privacy::HistoryPrivacy::new(snapshot.clone(), key));
+        }
+    }
+    // History keeps the expanded native client request, independent of hooks,
+    // candidate rewrites and provider encodings. Inspect it only after the
+    // actual forwarding decision, before quota reservation or any attempt.
+    if let (Some(lifecycle), Some(context)) = (&response_state, &response_context)
+        && lifecycle.persist
+    {
+        let mut expanded = context.original.clone();
+        if !expanded["input"].is_array() {
+            expanded["input"] = Value::Array(context.input_items.clone());
+        }
+        if let Some(privacy) = &history_privacy
+            && let Err(message) = privacy.protect(&mut expanded)
+        {
+            guard.reject("denied").await;
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+        let items = expanded["input"].as_array().unwrap();
+        let Some(start) = items.len().checked_sub(lifecycle.current_len) else {
+            guard.reject("failed").await;
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response state unavailable",
+            );
+        };
+        let admission = match state
+            .store
+            .save_response_input_if_active(
+                lifecycle.client_key,
+                &lifecycle.id,
+                &expanded,
+                &items[start..],
+            )
+            .await
+        {
+            // Start stored foreground streams before dispatch, while a write
+            // failure can still be reported as an HTTP error. Background
+            // workers already made this transition before entering relay.
+            Ok(true) if request.stream && !context.background => {
+                state
+                    .store
+                    .start_response(lifecycle.client_key, &lifecycle.id)
+                    .await
+            }
+            result => result,
+        };
+        match admission {
+            Ok(true) => {}
+            Ok(false) => {
+                guard.reject("cancelled").await;
+                return error(StatusCode::CONFLICT, "response is no longer active");
+            }
+            Err(_) => {
+                guard.reject("failed").await;
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response state unavailable",
+                );
+            }
+        }
+    }
+    if snapshot.log_bodies && defer_body_log {
+        // Responses cannot re-encode assistant files that Chat can carry.
+        // Build every log format from the same privacy-checked request; a
+        // persistent request logs its protected native body as sent.
+        let mut body = if let Some(context) = &response_context
+            && history_privacy.is_none()
+        {
+            // Warn retains the original body after inspection.
+            context.original.clone()
+        } else if let Some(body) = &persistent_body {
+            body.clone()
+        } else {
+            crate::protocol::encode_request(inbound_protocol, &request, &request.model)
+                .or_else(|_| {
+                    crate::protocol::encode_request(Protocol::OpenAI, &request, &request.model)
+                })
+                .unwrap_or_else(|_| crate::plugin::request_json(&request))
+        };
+        if history_privacy
+            .as_ref()
+            .is_none_or(|privacy| privacy.protect(&mut body).is_ok())
+        {
             let _ = state
                 .store
-                .save_request_body(&request_id, &crate::relay::capped_body(&body))
+                .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
                 .await;
         }
     }
@@ -910,8 +993,11 @@ pub async fn relay(
     // strategy orders the surviving list. `priority` keeps plugin output order.
     let weights =
         crate::strategy::candidate_weights(&route.candidates, &route.weights, &candidates);
-    let input_estimate =
-        crate::strategy::estimate_tokens(request.system.as_deref(), &request.messages);
+    let input_estimate = if let Some(body) = &persistent_body {
+        crate::responses::estimate_persistent_input(body, &request)
+    } else {
+        crate::strategy::estimate_tokens(request.system.as_deref(), &request.messages)
+    };
     // Only the conversation strategy keeps a per-conversation memory; other
     // strategies order without one.
     let conversation = (route.strategy == crate::strategy::DEFAULT_STRATEGY)
@@ -1030,6 +1116,7 @@ pub async fn relay(
                     let mut attempted_keys = Vec::new();
                     loop {
                         if let Some(lifecycle) = &response_state
+                            && lifecycle.persist
                             && state
                                 .store
                                 .response(lifecycle.client_key, &lifecycle.id)
@@ -1135,10 +1222,6 @@ pub async fn relay(
                         if fake_stream {
                             rewritten_request.stream = false;
                         }
-                        crate::rewrite::apply_prompt(
-                            &mut rewritten_request,
-                            &rewrite.prompt_replace,
-                        );
                         // Gemini carries the model in the URL path, not the body, so
                         // its `model` rules have to run on the model string itself;
                         // every other protocol rewrites the encoded body field.
@@ -1148,11 +1231,16 @@ pub async fn relay(
                         let encoded = if let Some(body) = &persistent_body {
                             let mut body = body.clone();
                             body["model"] = encode_model.into();
-                            if let Some(system) = &rewritten_request.system {
-                                body["instructions"] = system.clone().into();
-                            }
+                            crate::rewrite::apply_persistent_prompt(
+                                &mut body,
+                                &rewrite.prompt_replace,
+                            );
                             Ok(body)
                         } else {
+                            crate::rewrite::apply_prompt(
+                                &mut rewritten_request,
+                                &rewrite.prompt_replace,
+                            );
                             crate::protocol::encode_request(
                                 *protocol,
                                 &rewritten_request,
@@ -1665,14 +1753,14 @@ pub async fn relay(
                                     request_first_byte_ms,
                                     inflight: Some(inflight),
                                     log_bodies: snapshot.log_bodies,
-                                    redactions: redactions.clone(),
+                                    redactions,
+                                    history_privacy,
                                     inbound_protocol,
+                                    response_created_at: response_state
+                                        .as_ref()
+                                        .map(|state| state.created_at),
                                     response_state: response_state
-                                        .filter(|_| {
-                                            response_context.as_ref().is_some_and(|context| {
-                                                context.store || context.background
-                                            })
-                                        })
+                                        .filter(|lifecycle| lifecycle.persist)
                                         .map(|lifecycle| (lifecycle.client_key, lifecycle.id)),
                                     response_context,
                                 },
@@ -1804,9 +1892,11 @@ pub async fn relay(
                         if snapshot.normalize_text_tool_calls && persistent.is_none() {
                             crate::relay::normalize_text_response(&mut decoded, &request);
                         }
-                        // The reply is restored on the shared model, before any
-                        // protocol encoder quotes it for the client.
-                        crate::privacy::restore_response(&mut decoded, &redactions);
+                        // Responses render their durable view before restoring
+                        // the copy sent over the immediate client connection.
+                        if inbound != InboundProtocol::OpenAIResponses {
+                            crate::privacy::restore_response(&mut decoded, &redactions);
+                        }
                         // Reasoning with nothing the client can use — no text,
                         // tool call or other content — is retryable under the
                         // same `retry_empty_stream` switch as the streaming
@@ -1917,10 +2007,11 @@ pub async fn relay(
                                         ..decoded.take().unwrap()
                                     },
                                     response_context.as_ref(),
-                                    response_state.as_ref().map(|lifecycle| {
-                                        (lifecycle.client_key, lifecycle.id.clone())
-                                    }),
+                                    response_state.as_ref(),
                                     &state,
+                                    snapshot.log_bodies,
+                                    history_privacy.as_ref(),
+                                    &redactions,
                                 )
                                 .await,
                             )
@@ -1975,10 +2066,11 @@ pub async fn relay(
                                     ..decoded.unwrap()
                                 },
                                 response_context.as_ref(),
-                                response_state
-                                    .as_ref()
-                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                                response_state.as_ref(),
                                 &state,
+                                snapshot.log_bodies,
+                                None,
+                                &[],
                             )
                             .await,
                             privacy_warning.as_deref(),

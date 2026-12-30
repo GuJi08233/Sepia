@@ -424,27 +424,44 @@ pub(crate) fn http_attempt_error(
     }
     diagnostic
 }
-pub async fn json_response(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn json_response(
     inbound: crate::server::InboundProtocol,
-    response: ChatResponse,
+    mut response: ChatResponse,
     context: Option<&crate::responses::ResponseContext>,
-    response_state: Option<(i64, String)>,
+    response_state: Option<&crate::server::ResponseLifecycle>,
     state: &crate::server::AppState,
+    log_bodies: bool,
+    history_privacy: Option<&crate::privacy::HistoryPrivacy>,
+    redactions: &[crate::privacy::Redaction],
 ) -> Response<Body> {
+    let mut live = None;
     let value = match inbound {
         crate::server::InboundProtocol::Gemini { .. } => {
             encode_response(Protocol::Gemini, &response)
         }
         crate::server::InboundProtocol::Provider(protocol) => encode_response(protocol, &response),
         crate::server::InboundProtocol::OpenAIResponses => {
-            let value = context
-                .map(|context| crate::responses::encode_response_with_context(&response, context))
-                .unwrap_or_else(|| crate::responses::encode_response(&response));
-            if let (Some((client_key, id)), Some(context)) = (&response_state, context)
-                && (context.store || context.background)
+            let now = chrono::Utc::now().timestamp();
+            let times = crate::responses::ResponseTimes::new(
+                response_state.map_or(now, |state| state.created_at),
+            )
+            .finish(response.finish_reason, now);
+            let mut value = crate::responses::response_object_at(&response, context, false, times);
+            if let Some(privacy) = history_privacy
+                && privacy.protect(&mut value).is_err()
             {
-                let id = id.strip_prefix("resp_").unwrap_or(id);
-                let output = crate::responses::output_items(&response);
+                return crate::server::error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response history unavailable",
+                );
+            }
+            if let (Some(lifecycle), Some(context)) = (response_state, context)
+                && lifecycle.persist
+            {
+                let id = &lifecycle.id;
+                let client_key = &lifecycle.client_key;
+                let output = value["output"].as_array().expect("Responses output array");
                 let status = value
                     .get("status")
                     .and_then(serde_json::Value::as_str)
@@ -458,10 +475,13 @@ pub async fn json_response(
                         serde_json::json!({"type":event,"sequence_number":0,"response":value}),
                     );
                 } else if context.background {
-                    let mut encoder = crate::responses::StreamEncoder::with_context(
+                    let budget = crate::stream_capture::ResponseBudget::new();
+                    let mut encoder = crate::responses::StreamEncoder::with_budget(
                         response.id.clone(),
                         response.model.clone(),
                         Some(context.clone()),
+                        budget.clone(),
+                        times,
                     );
                     let mut events = vec![StreamEvent::Start {
                         id: response.id.clone(),
@@ -476,11 +496,22 @@ pub async fn json_response(
                         reasoning_tokens: response.reasoning_tokens,
                     });
                     events.push(StreamEvent::Stop(response.finish_reason));
-                    record_response_events(&mut recorded, &encoder.encode(&events));
+                    let encoded = encoder.encode(&events);
+                    if encoder.retention_exceeded()
+                        || !record_bounded_response_events(&mut recorded, &encoded, &budget)
+                        || history_privacy.is_some_and(|privacy| {
+                            privacy.protect_events(&mut recorded, &budget, &[]).is_err()
+                        })
+                    {
+                        return crate::server::error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "response history unavailable",
+                        );
+                    }
                 }
                 match state
                     .store
-                    .update_response(*client_key, id, status, &value, &output, &recorded)
+                    .update_response(*client_key, id, status, &value, output, &recorded)
                     .await
                 {
                     Ok(true) => {}
@@ -499,10 +530,18 @@ pub async fn json_response(
                     }
                 }
             }
+            if !context.is_some_and(|context| context.background)
+                && (history_privacy.is_some() || !redactions.is_empty())
+            {
+                crate::privacy::restore_response(&mut response, redactions);
+                live = Some(crate::responses::response_object_at(
+                    &response, context, false, times,
+                ));
+            }
             value
         }
     };
-    if state.snapshots.get().log_bodies {
+    if log_bodies {
         let _ = state
             .store
             .save_response_body(&response.id, &capped_body(&value.to_string()))
@@ -510,7 +549,7 @@ pub async fn json_response(
     }
     Response::builder()
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(value.to_string()))
+        .body(Body::from(live.unwrap_or(value).to_string()))
         .unwrap()
 }
 pub struct StreamContext {
@@ -542,8 +581,10 @@ pub struct StreamContext {
     /// Placeholders the privacy policy put into the request and the values
     /// they stand for; empty when nothing was redacted.
     pub redactions: Vec<crate::privacy::Redaction>,
+    pub(crate) history_privacy: Option<crate::privacy::HistoryPrivacy>,
     pub inbound_protocol: Protocol,
     pub response_context: Option<crate::responses::ResponseContext>,
+    pub response_created_at: Option<i64>,
     pub response_state: Option<(i64, String)>,
 }
 fn record_response_events(recorded: &mut Vec<serde_json::Value>, encoded: &str) {
@@ -916,9 +957,6 @@ pub(crate) fn stream_response(
     let response_guard = ResponseGuard::new(context.store.clone(), context.response_state.clone());
     let stream = async_stream::stream! {
         let mut response_guard = response_guard;
-        if let Some((client_key, id)) = &context.response_state {
-            let _ = context.store.response_status(*client_key, id.strip_prefix("resp_").unwrap_or(id), "in_progress").await;
-        }
         let _inflight = context.inflight.take();
         // Dropped at stream end AND on client disconnect: the live snapshot
         // must never outlive the stream it describes.
@@ -931,7 +969,7 @@ pub(crate) fn stream_response(
         let response_budget = is_responses.then(crate::stream_capture::ResponseBudget::new);
         let mut responses = match inbound {
             crate::server::InboundProtocol::OpenAIResponses => match &start {
-                StreamEvent::Start { id, model } => Some(crate::responses::StreamEncoder::with_budget(id.clone(), model.clone(), context.response_context.clone(), response_budget.as_ref().unwrap().clone())),
+                StreamEvent::Start { id, model } => Some(crate::responses::StreamEncoder::with_budget(id.clone(), model.clone(), context.response_context.clone(), response_budget.as_ref().unwrap().clone(), crate::responses::ResponseTimes::new(context.response_created_at.unwrap_or_else(|| chrono::Utc::now().timestamp())))),
                 _ => None,
             },
             _ => None,
@@ -1036,7 +1074,9 @@ pub(crate) fn stream_response(
                     Err(error) => { failed = true; failure_reason = Some(error); break; },
                 }
         }
+        // Only frames preceding this sequence have reached the client.
         let terminal_start = recorded_events.len();
+        let terminal_sequence = terminal_start as u64;
         let mut terminal_output = String::new();
         if !failed {
             let stop = terminal.unwrap_or(StreamEvent::Stop(crate::protocol::FinishReason::Other));
@@ -1057,6 +1097,24 @@ pub(crate) fn stream_response(
                 }
                 _ => stream_error(&inbound, message),
             };
+        }
+        // A restored stream may contain one match across several deltas.
+        // Project the bounded replay in place before any log or history write.
+        if let (Some(privacy), Some(budget)) = (&context.history_privacy, &response_budget)
+            && privacy.protect_events(&mut recorded_events, budget, &context.redactions).is_err()
+        {
+            failed = true;
+            failure_reason = Some("response history unavailable".into());
+            let value = json!({
+                "id":format!("resp_{}", context.request_id), "object":"response",
+                "created_at":context.response_created_at, "completed_at":null,
+                "status":"failed", "output":[],
+                "error":{"code":"server_error","message":"Response history unavailable"}
+            });
+            let event = json!({"type":"response.failed","sequence_number":terminal_sequence,"response":value});
+            terminal_output = format!("event: response.failed\ndata: {event}\n\n");
+            recorded_events.clear();
+            recorded_events.push(event);
         }
         let mut status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
         let attempt_error = if status == "failed" {
@@ -1146,7 +1204,15 @@ pub(crate) fn stream_response(
         }
         if context.log_bodies {
             let response = response.as_ref().expect("body logging enables capture");
-            let logged_value = stored_response.and(recorded_events.last()).map(|event| event["response"].clone());
+            let logged_value = if is_responses
+                && (context.response_state.is_some() || context.history_privacy.is_some())
+            {
+                recorded_events
+                    .last()
+                    .map(|event| event["response"].clone())
+            } else {
+                None
+            };
             let value = logged_value.unwrap_or_else(|| match context.inbound_protocol {
                 Protocol::OpenAIResponses => crate::responses::encode_response(response),
                 protocol => encode_response(protocol, response),
