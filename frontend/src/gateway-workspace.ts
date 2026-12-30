@@ -107,6 +107,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setData(next)
   }, [])
   const refreshQueue = useRef(new WorkspaceRefreshQueue())
+  const routeQueueRef = useRef<RouteUpdateQueue | null>(null)
   // Bumped only when a refresh touches the providers domain, so panels that
   // load their own provider-adjacent admin endpoints (e.g. proxy pools) reload
   // on relevant SSE pushes — NOT on every requests/analytics commit, which
@@ -140,6 +141,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     domains: readonly WorkspaceDomain[],
     background: boolean,
     source: 'direct' | 'live' | 'recheck',
+    routeReadGeneration?: number,
   ) => {
     const fromLive = source === 'live'
     const current = sequence.current
@@ -156,6 +158,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       // Live reads can wait behind direct reads in the FIFO. Choose their period at execution.
       const revision = fromLive ? periodRevision.current : issuedPeriod
       try {
+        // A write that finishes while this batch is in flight must keep its overlay.
+        const generation = routeReadGeneration ?? routeQueueRef.current?.readGeneration()
         const report = await readWorkspaceBatch(
           fetch, () => dataRef.current, domains, period ?? periodRef.current, includeVersion,
           batch, () => revision === periodRevision.current,
@@ -165,6 +169,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         const complete = full && !failure && workspaceDomains.every(domain => report.applied.has(domain))
         if (hasSnapshot.current || complete) {
           hasSnapshot.current = true
+          if (report.applied.has('routes')) routeQueueRef.current?.sync(report.next.routes, generation)
           if (report.applied.size) publish(report.next)
           if (report.applied.has('providers')) setProvidersRevision(value => value + 1)
           if (!fromLive) liveRef.current?.supersede(report.applied, true)
@@ -201,14 +206,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const refresh = useCallback(async (
     period = periodRef.current,
     domains: readonly WorkspaceDomain[] = workspaceDomains,
-    options: { background?: boolean } = {},
+    options: { background?: boolean; routeReadGeneration?: number } = {},
   ) => {
     if (period !== periodRef.current) {
       periodRef.current = period
       ++periodRevision.current
       liveRef.current?.supersede(['analytics'], true)
     }
-    return (await refreshInternal(period, domains, options.background === true, 'direct')) !== undefined
+    return (await refreshInternal(period, domains, options.background === true, 'direct', options.routeReadGeneration)) !== undefined
   }, [refreshInternal])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
@@ -217,7 +222,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const notifyRef = useRef(notify)
   notifyRef.current = notify
   const [routeOverlays, setRouteOverlays] = useState<ReadonlyMap<number, RouteRule>>(() => new Map())
-  const routeQueueRef = useRef<RouteUpdateQueue | null>(null)
   const routeQueue = routeQueueRef.current ?? (routeQueueRef.current = new RouteUpdateQueue({
     save: async (route, changes) => {
       if (Object.keys(changes).length === 1 && 'active' in changes) {
@@ -234,7 +238,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     },
     // Reconciliation is deliberately background-only. A lost route read must
     // leave the app ready and let the queue report the failed save path.
-    reload: async () => { await refreshRef.current(undefined, ['routes'], { background: true }) },
+    reload: (readGeneration) => refreshRef.current(undefined, ['routes'], { background: true, routeReadGeneration: readGeneration }),
     onChange: (overlays) => setRouteOverlays(overlays),
     onError: (cause, routeName) => {
       const message = cause instanceof Error ? cause.message : String(cause)
@@ -601,7 +605,7 @@ export interface GatewayWorkspace extends WorkspaceData {
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
   /** True when the snapshot committed, false when a newer session check superseded the read. */
-  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<boolean>
+  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean; routeReadGeneration?: number }) => Promise<boolean>
   checkGateway: () => Promise<GatewayStatus>
   recheckSession: () => Promise<void>
   run: <Value>(

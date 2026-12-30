@@ -62,6 +62,7 @@ export function ProvidersView() {
         }), ['providers', 'routes'], isCurrent,
       )
     } catch (cause) {
+      if (!isCurrent()) throw cause
       // The gateway commits a new provider before its follow-up steps (the
       // monitor row and the runtime snapshot refresh) run, and answers 500
       // when one of those fails although the provider already exists. This
@@ -321,8 +322,7 @@ export function ProvidersView() {
         onDelete={
           editing && canEdit
             ? () => {
-                setDeleting(editing)
-                close()
+                if (close()) setDeleting(editing)
               }
             : undefined
         }

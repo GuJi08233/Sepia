@@ -567,3 +567,228 @@ for (const status of ['offline', 503, 200, 401, 403]) {
     }
   })
 }
+
+test('a committed route survives a failed refresh until the next authoritative snapshot', async () => {
+  const errors = []
+  let visible
+  let closed = false
+  const queue = new RouteUpdateQueue({
+    save: async () => {},
+    reload: async () => { throw new Error('read offline') },
+    onChange: overlays => { visible = overlays },
+    onError: cause => errors.push(cause.message),
+  })
+  queue.enqueue(route, { ...route, name: 'Saved' }, () => { closed = true })
+  await queue.whenIdle()
+  assert.deepEqual(errors, ['read offline'])
+  assert.equal(closed, false)
+  assert.equal(visible.get(route.id).name, 'Saved')
+  assert.equal(queue.peek(route).name, 'Saved')
+  const authoritative = { ...route, name: 'Normalized' }
+  queue.sync([authoritative])
+  assert.equal(visible.size, 0)
+  assert.equal(queue.peek(authoritative), authoritative)
+})
+
+test('a later edit uses the last successful write even after read and subsequent write failures', async () => {
+  const names = []
+  const queue = new RouteUpdateQueue({
+    save: async next => {
+      names.push(next.name)
+      if (names.length === 2) throw new Error('rejected')
+    },
+    reload: async () => { if (names.length < 3) throw new Error('offline') },
+  })
+  queue.enqueue(route, { name: 'Saved' })
+  await queue.whenIdle()
+  queue.enqueue(route, { name: 'Rejected' })
+  await queue.whenIdle()
+  assert.equal(queue.peek(route).name, 'Saved')
+  queue.enqueue(route, { active: false })
+  await queue.whenIdle()
+  assert.deepEqual(names, ['Saved', 'Rejected', 'Saved'])
+  assert.equal(queue.overlays().size, 0)
+})
+
+test('lost access during readback drops saved overlays', async () => {
+  const queue = new RouteUpdateQueue({
+    save: async () => {},
+    reload: async () => { throw new ApiError('denied', 403) },
+  })
+  queue.enqueue(route, { active: false })
+  await queue.whenIdle()
+  assert.equal(queue.overlays().size, 0)
+})
+
+test('delete drains only its route, including queued form and toggle writes, and rejects late edits', async () => {
+  const put = deferred()
+  const other = deferred()
+  const deleting = deferred()
+  const finish = deferred()
+  const calls = []
+  const queue = new RouteUpdateQueue({
+    save: async (next, changes) => {
+      if (next.id !== route.id) return other.promise
+      calls.push(Object.keys(changes).length === 1 && 'active' in changes ? 'enabled' : next.name)
+      if (calls.length === 1) await put.promise
+    },
+    reload: async () => { calls.push('reload') },
+  })
+  queue.enqueue({ ...route, id: 99 }, { active: false })
+  queue.enqueue(route, { name: 'First' })
+  queue.enqueue(route, { name: 'Form' }, () => {})
+  queue.enqueue(route, { active: false })
+  const removed = queue.remove(route.id, async () => {
+    calls.push('DELETE')
+    deleting.resolve()
+    await finish.promise
+  })
+  queue.enqueue(route, { name: 'Too late' })
+  assert.equal(await queue.remove(route.id, assert.fail), false)
+  assert.deepEqual(calls, ['First'])
+  put.resolve()
+  await deleting.promise
+  queue.enqueue(route, { active: true })
+  assert.deepEqual(calls, ['First', 'Form', 'enabled', 'reload', 'DELETE'])
+  finish.resolve()
+  assert.equal(await removed, true)
+  queue.enqueue(route, { name: 'Stale handler' })
+  await queue.whenIdle(route.id)
+  assert.equal(queue.overlays().has(route.id), false)
+  assert.equal(queue.isDeleted(route.id), true)
+  assert.equal(calls.at(-1), 'DELETE')
+  other.resolve()
+  await queue.whenIdle()
+})
+
+test('failed deletion permits another edit while successful deletion retires unrefreshed saves', async () => {
+  const saved = []
+  const queue = new RouteUpdateQueue({
+    save: async next => { saved.push(next.name) },
+    reload: async () => { throw new Error('read offline') },
+  })
+  queue.enqueue(route, { name: 'Committed' })
+  await assert.rejects(queue.remove(route.id, async () => { throw new Error('in use') }), /in use/)
+  assert.equal(queue.isDeleting(route.id), false)
+  assert.equal(queue.peek(route).name, 'Committed')
+  queue.enqueue(route, { active: false })
+  await queue.remove(route.id, async () => {})
+  assert.deepEqual(saved, ['Committed', 'Committed'])
+  assert.equal(queue.overlays().size, 0)
+  assert.equal(queue.isDeleted(route.id), true)
+  queue.sync([])
+  assert.equal(queue.isDeleted(route.id), false)
+  queue.enqueue(route, { active: true })
+  assert.equal(await queue.routeForTest(route), null)
+  assert.deepEqual(saved, ['Committed', 'Committed'])
+})
+
+test('a waiting test skips a deleting route without waiting for another route to finish', async () => {
+  const first = deferred()
+  const second = deferred()
+  const queue = new RouteUpdateQueue({
+    save: next => next.id === route.id ? first.promise : second.promise,
+    reload: async () => {},
+  })
+  const other = { ...route, id: 8 }
+  queue.enqueue(other, { active: false })
+  queue.enqueue(route, { active: false })
+  const testRoute = queue.routeForTest(route)
+  const deleting = queue.remove(route.id, async () => {})
+  first.resolve()
+  assert.equal(await testRoute, null)
+  await deleting
+  assert.equal(await queue.routeForTest(route), null)
+  second.resolve()
+  await queue.whenIdle()
+})
+
+test('a GET that started before a committed write cannot clear its saved overlay after a failed follow-up', async () => {
+  const names = []
+  const readGenerations = []
+  const queue = new RouteUpdateQueue({
+    save: async next => {
+      names.push(next.name)
+      if (next.name === 'C') throw new Error('write C failed')
+    },
+    reload: async generation => { readGenerations.push(generation); throw new Error('read offline') },
+  })
+  queue.sync([route], 0)
+  queue.enqueue(route, { name: 'B' })
+  queue.enqueue(route, { name: 'C' })
+  await queue.whenIdle()
+
+  // This represents the older workspace GET finishing after B and failed C.
+  queue.sync([{ ...route, name: 'A' }], 0)
+  assert.deepEqual(names, ['B', 'C'])
+  assert.deepEqual(readGenerations, [1])
+  assert.equal(queue.peek(route).name, 'B')
+  assert.equal(queue.overlays().get(route.id).name, 'B')
+})
+
+test('a toggle-only write merges active onto a newer server candidate snapshot', async () => {
+  const put = deferred()
+  const server = { ...route, name: 'Candidate B', candidates: [{ ...route.candidates[0], model: 'model-b2' }] }
+  let submitted
+  const queue = new RouteUpdateQueue({
+    save: async (next, changes) => {
+      submitted = { next, changes }
+      await put.promise
+    },
+    reload: async () => { throw new Error('read offline') },
+  })
+  queue.sync([route], 0)
+  queue.enqueue(route, { active: false })
+  queue.sync([server], 0)
+  put.resolve()
+  await queue.whenIdle()
+  assert.equal(submitted.changes.active, false)
+  assert.equal(queue.peek(route).name, 'Candidate B')
+  assert.equal(queue.peek(route).candidates[0].model, 'model-b2')
+  assert.equal(queue.peek(route).active, false)
+})
+
+test('an ambiguous DELETE verifies existence before retiring the route', async () => {
+  let verified = 0
+  const queue = new RouteUpdateQueue({ save: async () => {}, reload: async () => {} })
+  const removed = await queue.remove(
+    route.id,
+    async () => { throw new ApiError('refresh failed after delete', 500) },
+    async () => { verified++; return false },
+  )
+  assert.equal(verified, 1)
+  assert.equal(removed, true)
+  assert.equal(queue.isDeleted(route.id), true)
+  assert.equal(queue.isDeleting(route.id), false)
+})
+
+test('an explicit DELETE rejection unlocks edits without an existence probe', async () => {
+  let verified = false
+  const saved = []
+  const queue = new RouteUpdateQueue({
+    save: async next => { saved.push(next.name) },
+    reload: async () => {},
+  })
+  await assert.rejects(queue.remove(
+    route.id,
+    async () => { throw new ApiError('route is in use', 409) },
+    async () => { verified = true; return true },
+  ), /route is in use/)
+  queue.enqueue(route, { name: 'Editable after rejection' })
+  await queue.whenIdle()
+  assert.equal(verified, false)
+  assert.deepEqual(saved, ['Editable after rejection'])
+})
+
+test('a superseded route read keeps the committed overlay until a fresh snapshot arrives', async () => {
+  const queue = new RouteUpdateQueue({ save: async () => {}, reload: async () => false })
+  queue.sync([route])
+  const beforeWrite = queue.readGeneration()
+  queue.enqueue(route, { active: false })
+  assert.equal(await queue.whenIdle(route.id), false)
+  assert.equal(queue.overlays().get(route.id).active, false)
+  queue.sync([route], beforeWrite)
+  assert.equal(queue.overlays().get(route.id).active, false)
+  queue.sync([{ ...route, active: false }], queue.readGeneration())
+  assert.equal(queue.overlays().size, 0)
+})

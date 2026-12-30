@@ -1,3 +1,4 @@
+import { RouteUpdateQueue } from './route-persist.ts'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -38,7 +39,7 @@ async function mount(t, browser) {
     },
     './key-login': { readStoredKey: () => null },
     // The route overlay queue is created on mount; its saves are not exercised here.
-    './route-persist': { RouteUpdateQueue: class {} },
+    './route-persist': { RouteUpdateQueue },
     './settings': { defaultSettings: {}, readBrowserSettings: () => ({}), showingSharedTheme: settings => settings },
     './translation': { localeOf: () => 'en' },
     './display-format.ts': { syncDisplayPrefs() {} },

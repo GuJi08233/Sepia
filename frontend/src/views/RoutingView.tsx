@@ -606,31 +606,25 @@ export function RoutingView() {
   const [editing, setEditing] = useState<RouteRule | null>(null)
   const [open, setOpen] = useState(false)
   const [deleting, setDeleting] = useState<RouteRule | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
   const testRequest = useRef<AbortController | null>(null)
   const [test, setTest] = useState<{
     route: RouteRule
-    running: boolean
+    stage?: 'saving' | 'probing'
     results?: RouteTestResponse
     error?: string
   } | null>(null)
   const testing = test?.route
-  const testRunning = test?.running
+  const testStage = test?.stage
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<number>()
   const octopus = settings.themeSkin === 'octopus'
 
   const visibleRoutes = useMemo(
-    () =>
-      routeOverlays.size
-        ? routes.map((route) => routeOverlays.get(route.id) ?? route)
-        : routes,
-    [routes, routeOverlays],
+    () => routes.filter((route) => !queue.isDeleted(route.id)).map((route) => routeOverlays.get(route.id) ?? route),
+    [queue, routes, routeOverlays],
   )
-
-  useEffect(() => {
-    queue.sync(routes)
-  }, [queue, routes])
 
   const filtered = useMemo(
     () =>
@@ -690,6 +684,33 @@ export function RoutingView() {
     setEditing(null)
   }
 
+  const closeDelete = () => {
+    if (!deleteBusy) setDeleting(null)
+  }
+
+  const removeRoute = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!canEdit || !deleting || deleteBusy || queue.isDeleting(deleting.id)) return
+    setDeleteBusy(true)
+    try {
+      const removed = await queue.remove(deleting.id, () =>
+        run(() => api(`/api/v1/routes/${deleting.id}`, { method: 'DELETE' }), ['routes']),
+        async () => {
+          const rows = await api<Array<{ id: number }>>('/api/v1/routes')
+          return rows.some((row) => row.id === deleting.id)
+        },
+      )
+      if (removed) {
+        setDeleting(null)
+        notify(t('routeRemoved'))
+      }
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setDeleteBusy(false)
+    }
+  }
+
   useLayoutEffect(() => {
     if (!canEdit) setTest(null)
     return () => {
@@ -710,15 +731,24 @@ export function RoutingView() {
     testRequest.current?.abort()
     const request = new AbortController()
     testRequest.current = request
-    setTest({ route, running: true })
+    let target = queue.peek(route)
+    setTest({ route: target, stage: 'saving' })
     try {
-      const results = await api<RouteTestResponse>(`/api/v1/routes/${route.id}/test`, {
+      const latest = await queue.routeForTest(route)
+      if (testRequest.current !== request) return
+      if (!latest) {
+        setTest({ route: target, error: t('routeTestUnconfirmed') })
+        return
+      }
+      target = latest
+      setTest({ route: target, stage: 'probing' })
+      const results = await api<RouteTestResponse>(`/api/v1/routes/${target.id}/test`, {
         method: 'POST', signal: request.signal,
       })
-      if (testRequest.current === request) setTest({ route, running: false, results })
+      if (testRequest.current === request) setTest({ route: target, results })
     } catch (cause) {
       if (testRequest.current === request) {
-        setTest({ route, running: false, error: cause instanceof Error ? cause.message : String(cause) })
+        setTest({ route: target, error: cause instanceof Error ? cause.message : String(cause) })
       }
     } finally {
       if (testRequest.current === request) testRequest.current = null
@@ -970,24 +1000,15 @@ export function RoutingView() {
 
       <Modal
         open={canEdit && !!deleting}
-        onClose={() => setDeleting(null)}
+        onClose={closeDelete}
         title={t('removeRouteTitle')}
         description={t('removeRouteDescription')}
       >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            if (deleting) {
-              run(() => api(`/api/v1/routes/${deleting.id}`, { method: 'DELETE' }), ['routes'])
-                .then(() => notify(t('routeRemoved')))
-                .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
-            }
-            setDeleting(null)
-          }}
-        >
+        <form onSubmit={removeRoute}>
           <DialogActions
-            onClose={() => setDeleting(null)}
-            label={t('removeRoute')}
+            onClose={closeDelete}
+            label={deleteBusy ? t('loading') : t('removeRoute')}
+            disabled={deleteBusy}
             danger
           />
         </form>
@@ -1005,10 +1026,10 @@ export function RoutingView() {
             <span className="test-match-label">{t('whenModelMatches')}</span>
             <code className="mono">{testing?.patterns.join(' · ') || t('noMatchPatterns')}</code>
           </div>
-          {testRunning && (
+          {testStage && (
             <p className="route-test-running">
               <RefreshCw size={14} className="spin" />
-              {t('routeTestRunning')}
+              {t(testStage === 'saving' ? 'routeTestSaving' : 'routeTestRunning')}
             </p>
           )}
           {test?.error && <p className="route-test-error">{test.error}</p>}
@@ -1044,10 +1065,10 @@ export function RoutingView() {
               <button
                 type="button"
                 className="button secondary"
-                disabled={testRunning}
+                disabled={!!testStage}
                 onClick={() => void runRouteTest(testing)}
               >
-                <RefreshCw size={13} className={testRunning ? 'spin' : ''} />
+                <RefreshCw size={13} className={testStage ? 'spin' : ''} />
                 {t('routeTestRerun')}
               </button>
             </div>

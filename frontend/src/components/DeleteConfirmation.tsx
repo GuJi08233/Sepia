@@ -6,7 +6,7 @@ import { DialogActions, Modal } from './UI'
 
 type Target = { name: string; warning: TranslationKey; remove: () => Promise<void> }
 
-export function useDeleteConfirmation() {
+export function useDeleteConfirmation(details?: React.ReactNode) {
   const t = useTranslation()
   const [target, setTarget] = useState<Target | null>(null)
   const [busy, setBusy] = useState(false)
@@ -45,6 +45,7 @@ export function useDeleteConfirmation() {
 
   const dialog = target && (
     <Modal open onClose={close} title={t('removeNamed', { name: target.name })} description={t(target.warning)}>
+      {details}
       <form onSubmit={confirm}>
         {error && <p className="setting-note database-error" role="alert">{t(error)}</p>}
         <DialogActions onClose={close} label={busy ? t('loading') : t('deleteNamed', { name: target.name })} disabled={busy} danger />

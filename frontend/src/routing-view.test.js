@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { act, component } from './component-test.js'
+import { act as reactAct } from 'react'
+import { loadDialog } from './dialog-test.js'
+import { RouteUpdateQueue } from './route-persist.ts'
 
 const mount = component('./views/RoutingView.tsx', 'RoutingView')
 const routes = ['A', 'B'].map((name, id) => ({
@@ -12,7 +15,7 @@ async function setup(t, themeSkin = 'octopus') {
   const requests = []
   const workspace = {
     routes, settings: { themeSkin }, session: { can_edit: true }, requests: [],
-    routeOverlays: new Map(), routeQueue: { sync() {} },
+    routeOverlays: new Map(), routeQueue: new RouteUpdateQueue({ save: async () => {}, reload: async () => {} }),
   }
   const view = await mount(t, {
     workspace,
@@ -113,4 +116,134 @@ test('losing edit access retires a test and restoring access leaves the dialog c
   await view.render()
   assert.equal(Boolean(view.dialog()), false)
   assert.ok(view.requests[0].signal.aborted)
+})
+
+const mountQueueView = loadDialog('./views/RoutingView.tsx', 'RoutingView')
+const route = {
+  id: 7, name: 'Smart', slug: 'smart', active: true, patterns: ['old'],
+  candidates: [{ id: 'a', provider: 'First', model: 'a', enabled: true }],
+}
+
+async function routing(t, options) {
+  const calls = []
+  const messages = []
+  const workspace = {
+    routes: [route], routeOverlays: new Map(), requests: [], settings: { themeSkin: options.skin ?? 'octopus' },
+    session: { can_edit: true }, notify: key => messages.push(key),
+    run: operation => operation(),
+    api: async (path, init) => {
+      calls.push([path, init.method])
+      return options.api?.(path, init)
+    },
+  }
+  const queue = new RouteUpdateQueue({
+    save: options.save, reload: options.reload ?? (async () => {}),
+    onChange: overlays => { workspace.routeOverlays = overlays },
+  })
+  workspace.routeQueue = queue
+  const dialog = await mountQueueView(t, workspace, {}, {
+    '../components/UI': { Modal: 'Modal', DialogActions: 'DialogActions', SectionHeading: 'SectionHeading', StatusText: 'StatusText', Toggle: 'Toggle', InfoTip: 'InfoTip' },
+    '../components/RouteCards': { RouteCards: 'RouteCards' },
+    '../components/RouteChain': { RouteChain: 'RouteChain' },
+    '../components/AiRouteDialog': { AiRouteDialog: 'AiRouteDialog' },
+    '../components/ModelGroupsDialog': { default: 'ModelGroupsDialog' },
+    '../components/Dropdown': { Dropdown: 'Dropdown' },
+    '../components/RewriteEditor': { RewriteEditor: 'RewriteEditor' },
+    '../theme': { systemPrefersLight: () => false, resolveThemeMode: () => 'light' },
+  })
+  return { ...dialog, queue, calls, messages, workspace }
+}
+
+test('route confirmation waits for a pending save and hides the removed route despite stale list data', async t => {
+  const saving = Promise.withResolvers()
+  const { first, all, calls, messages } = await routing(t, { save: () => saving.promise })
+  await reactAct(() => first('RouteCards').onToggle(route, false))
+  await reactAct(() => first('RouteCards').onDelete(route))
+  const submit = () => first('form').onSubmit({ preventDefault() {} })
+  await reactAct(async () => { void submit(); void submit() })
+  assert.equal(first('DialogActions').disabled, true)
+  assert.deepEqual(calls, [])
+  await reactAct(async () => saving.resolve())
+  assert.deepEqual(calls, [['/api/v1/routes/7', 'DELETE']])
+  assert.deepEqual(messages, ['routeRemoved'])
+  assert.equal(all('RouteCards').length, 0)
+})
+
+test('card tests wait for candidate and enabled writes and show the latest saved patterns', async t => {
+  const put = Promise.withResolvers()
+  const toggle = Promise.withResolvers()
+  const saved = []
+  const { first, all, queue, calls } = await routing(t, {
+    save: async (next, changes) => {
+      saved.push(next)
+      await ('active' in changes ? toggle.promise : put.promise)
+    },
+    reload: async () => queue.sync([{ ...saved.at(-1), patterns: ['normalized'] }]),
+  })
+  const cards = first('RouteCards')
+  const candidates = [{ ...route.candidates[0], model: 'new' }]
+  await reactAct(() => cards.onPersist(route, { candidates }))
+  await reactAct(() => cards.onToggle(route, false))
+  await reactAct(() => cards.onTest(route))
+  assert.deepEqual(calls, [])
+  await reactAct(async () => put.resolve())
+  assert.equal(saved.length, 2)
+  assert.equal(saved[1].active, false)
+  assert.deepEqual(saved[1].candidates, candidates)
+  assert.deepEqual(calls, [])
+  await reactAct(async () => toggle.resolve())
+  assert.deepEqual(calls, [['/api/v1/routes/7/test', 'POST']])
+  assert.ok(all('code').some(node => node.props.children === 'normalized'))
+})
+
+test('a failed save cannot dispatch a queued route probe', async t => {
+  const put = Promise.withResolvers()
+  const { first, all, calls } = await routing(t, { save: () => put.promise })
+  const cards = first('RouteCards')
+  await reactAct(() => cards.onToggle(route, false))
+  await reactAct(() => cards.onTest(route))
+  await reactAct(async () => put.reject(new Error('rejected')))
+  assert.deepEqual(calls, [])
+  assert.ok(all('p').some(node => node.props.className === 'route-test-error'))
+})
+
+test('closing a test while saving cancels its wait and never dispatches the probe', async t => {
+  const put = Promise.withResolvers()
+  const { first, all, calls } = await routing(t, { save: () => put.promise })
+  const cards = first('RouteCards')
+  await reactAct(() => cards.onToggle(route, false))
+  await reactAct(() => cards.onTest(route))
+  await reactAct(all('Modal').find(node => node.props.title === 'routeTestTitle').props.onClose)
+  await reactAct(async () => put.resolve())
+  assert.deepEqual(calls, [])
+})
+
+test('detail and rerun use fresh saved routes and discard a previous dialog’s late result', async t => {
+  const firstTest = Promise.withResolvers()
+  const saving = Promise.withResolvers()
+  let oldSignal
+  const { all, first, calls, queue } = await routing(t, {
+    skin: 'sepia', save: () => saving.promise,
+    api: (path, { signal }) => {
+      if (oldSignal) return { candidates: [] }
+      oldSignal = signal
+      return firstTest.promise
+    },
+  })
+  const button = label => all('button').find(node => [node.props.children].flat().includes(label)).props
+  await reactAct(async () => button('testRoute').onClick())
+  assert.equal(calls.length, 1)
+  await reactAct(all('Modal').find(node => node.props.title === 'routeTestTitle').props.onClose)
+  assert.equal(oldSignal.aborted, true)
+  await reactAct(() => first('Toggle').onChange())
+  await reactAct(async () => button('testRoute').onClick())
+  assert.equal(calls.length, 1)
+  await reactAct(async () => saving.resolve())
+  assert.equal(calls.length, 2)
+  await reactAct(async () => firstTest.reject(new Error('old test')))
+  assert.ok(!all('p').some(node => node.props.className === 'route-test-error'))
+  queue.sync([{ ...route, patterns: ['newest'] }])
+  await reactAct(async () => button('routeTestRerun').onClick())
+  assert.equal(calls.length, 3)
+  assert.ok(all('code').some(node => node.props.children === 'newest'))
 })

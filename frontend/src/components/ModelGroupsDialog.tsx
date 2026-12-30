@@ -84,7 +84,12 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
       setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
-  const deletion = useDeleteConfirmation()
+  const deletion = useDeleteConfirmation(
+    <div className="delete-warning">
+      <Trash2 size={17} />
+      <span>{t('deleteModelGroupReferences')}</span>
+    </div>,
+  )
   const remove = (id: number, name: string) => deletion.request(name, 'modelGroupDeleteWarning', async () => {
     await run(() => api(`/api/v1/model-groups/${id}`, { method: 'DELETE' }), ['modelGroups'])
     notify(t('modelGroupDeleted'))

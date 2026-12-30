@@ -1,3 +1,4 @@
+import { RouteUpdateQueue } from './route-persist.ts'
 import { ApiError } from './api.ts'
 import * as live from './live-refresh.ts'
 import * as workspace from './workspace-data.ts'
@@ -55,7 +56,7 @@ export function createGateway() {
   }
   const { useGatewayWorkspace } = loadModule('./gateway-workspace.ts', {
     './api': { api, ApiError }, './settings': settings, './live-refresh': live, './workspace-data': workspace,
-    './route-persist': { RouteUpdateQueue: class {} },
+    './route-persist': { RouteUpdateQueue },
     './translation': { localeOf: () => 'en' }, './theme': { applyTheme() {} },
     './key-login': { readStoredKey: () => null },
     './display-format.ts': { syncDisplayPrefs() {} }, './read-cache.ts': { readCache: { clear() {} } },

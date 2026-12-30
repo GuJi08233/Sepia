@@ -54,3 +54,22 @@ test('stopping polling during cancellation discards an in-flight read', async (t
   assert.deepEqual(poll.events, [])
   assert.equal(poll.reads(), 1)
 })
+
+test('a bounded poll backs off after repeated failures and clears the deadline on recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let reads = 0
+  const events = []
+  pollSyncJob(async () => {
+    if (++reads <= 3) throw new Error('offline')
+    return 'done'
+  }, job => { events.push(job); return false }, reason => events.push(reason), 60_000)
+  for (const delay of [1500, 1500, 1500, 1500]) {
+    t.mock.timers.tick(delay)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(reads, 3)
+  t.mock.timers.tick(10_000)
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(60_000)
+  assert.deepEqual(events, ['done'])
+})

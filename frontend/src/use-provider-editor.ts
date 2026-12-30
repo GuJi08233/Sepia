@@ -32,7 +32,9 @@ export function useProviderEditor(
     if (canEdit) publish({ id: ++sequence.current, provider, saving: false })
   }
   const close = () => {
-    if (editor && active.current?.id === editor.id) publish(null)
+    if (!editor || active.current?.id !== editor.id) return false
+    publish(null)
+    return true
   }
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     if (!editor || editor.saving || active.current !== editor) return

@@ -18,6 +18,10 @@ type KeyCheck = { ok: boolean; models: string[]; latency_ms: number; error: stri
 type KeyProbe = { ok: boolean; model: string; latency_ms: number; endpoint: string; error: string | null }
 type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
 type EndpointDraft = ProviderEndpointDraftState & { endpoint: string; endpointRequiresEdit?: boolean }
+type EditorOperation = {
+  kind: 'idle' | 'saving' | 'toggling' | 'starting' | 'polling' | 'cancelling' | 'merging' | 'reloaded' | 'interrupted'
+}
+const MODEL_SYNC_TIMEOUT_MS = 5 * 60_000
 let keyDraftId = 0
 let endpointDraftId = 0
 const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, scopeError: null, check: null, probe: null, endpointId, storedId })
@@ -41,6 +45,34 @@ const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]
   return { endpoints, keys }
 }
 const maskKey = (value: string) => value.length > 12 ? `${value.slice(0, 4)}…${value.slice(-4)}` : '••••'
+const MODEL_SYNC_MERGE_TIMEOUT_MS = 15_000
+type PendingModelSync = {
+  kind: 'tracking' | 'cancelling' | 'merging'
+  job: ModelSyncJob | null
+  owner: number
+}
+// Model sync jobs live in the gateway, so their client-side lock must survive
+// a dialog unmount and be keyed by provider rather than by one dialog instance.
+const pendingModelSync = new Map<number, PendingModelSync>()
+let modelSyncSessionSequence = 0
+
+async function withRecoverableTimeout<Value>(operation: () => Promise<Value>, timeoutMs: number): Promise<Value> {
+  const pending = operation()
+  // The underlying refresh has no abort signal. Keep a late rejection handled
+  // after the recoverable timeout returns control to the dialog.
+  void pending.catch(() => {})
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<Value>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('workspace refresh timed out')), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 export function ProviderMark({ name, short, color, small = false }: Pick<Provider, 'name' | 'short' | 'color'> & { small?: boolean }) {
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
@@ -117,7 +149,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   provider?: Provider | null
 }) {
   const [name, setName] = useState('')
-  const { channelGroups, plugins, notify, run } = useWorkspace()
+  const { channelGroups, plugins, providers, refresh, notify, run } = useWorkspace()
   const t = useTranslation()
   const [family, setFamily] = useState<'openai' | 'anthropic' | 'gemini'>('openai')
   const [openAIPolicy, setOpenAIPolicy] = useState<OpenAIEndpointPolicy>('openai')
@@ -134,17 +166,30 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   const testing = runs.find((run) => run.kind === 'check')
   const probing = runs.find((run) => run.kind === 'probe')
   const fetching = runs.some((run) => run.kind === 'fetch')
+  const busy = saving || runs.length > 0
   const [keyDrafts, setKeyDrafts] = useState<KeyDraft[]>(() => initialDrafts(provider).keys)
   const [groupOpen, setGroupOpen] = useState(false)
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
   const [autoSyncModels, setAutoSyncModels] = useState(provider?.autoSyncModels ?? false)
-  const [modelSyncBusy, setModelSyncBusy] = useState(false)
+  const syncedModels = useRef(new Set<string>())
+  const [operation, setOperation] = useState<EditorOperation>({ kind: 'idle' })
+  // Claim the editor before React renders the disabled controls. A previous
+  // handler (including a poll racing cancellation) cannot release a newer claim.
+  const active = useRef<EditorOperation | null>(operation)
+  const transition = (kind: EditorOperation['kind']) => {
+    const next = { kind }
+    active.current = next
+    setOperation(next)
+    return () => active.current === next
+  }
+  const locked = busy || operation.kind !== 'idle'
   // Outcome of the sync run inside this dialog, a clean run included; the
   // provider row the dialog was opened from keeps the status from before it.
   const [modelSyncRun, setModelSyncRun] = useState<{ status: ProviderModelSyncStatus | null } | null>(null)
   // The sync job this dialog follows: the gateway probes the keys off the
   // request and the dialog reads the job's progress until it ends.
   const [modelSyncJob, setModelSyncJob] = useState<ModelSyncJob | null>(null)
+  const modelSyncSession = useRef(0)
   const [modelDraft, setModelDraft] = useState('')
   // null closes the dialog. Expanding a row only reveals its checkboxes:
   // the saved scope changes on a detection result or an explicit edit.
@@ -168,6 +213,8 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     setFetchOpen(false)
     setExpandedScopes(null)
     if (!open) return
+    const session = ++modelSyncSessionSequence
+    modelSyncSession.current = session
     const nextType = provider ? protocolOf(provider) : 'openai'
     const drafts = initialDrafts(provider)
     setName(provider?.name || '')
@@ -186,9 +233,13 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     setKeyDrafts(drafts.keys)
     setModels([...(provider?.modelsList || [])])
     setAutoSyncModels(provider?.autoSyncModels ?? false)
-    setModelSyncBusy(false)
+    syncedModels.current = new Set(provider?.modelsList)
+    const pendingSync = provider ? pendingModelSync.get(provider.id) : undefined
+    if (provider && pendingSync) pendingModelSync.set(provider.id, { ...pendingSync, owner: session })
+    const resumedJob = pendingSync?.job ?? (pendingSync && provider ? { providerId: provider.id, startedAt: '', phase: 'running' as const, keys: [], result: null, error: '' } : null)
+    setModelSyncJob(resumedJob)
+    transition(pendingSync?.kind === 'merging' && pendingSync.job ? 'merging' : pendingSync ? 'polling' : 'idle')
     setModelSyncRun(null)
-    setModelSyncJob(null)
     setModelDraft('')
     setFetchResults([])
     setSelectedModels([])
@@ -201,7 +252,13 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     setAutoSyncOpen(true)
     setMonitorOpen(true)
     setRewriteOpen(false)
-    return probes.reset
+    if (pendingSync?.kind === 'merging' && pendingSync.job) {
+      queueMicrotask(() => { void settleModelSyncRef.current(pendingSync.job as ModelSyncJob, session) })
+    }
+    return () => {
+      active.current = null
+      probes.reset()
+    }
   }, [open, provider?.id, probes])
   // Invalidate before paint, including results that already landed. Scope and
   // feedback edits replace key objects without changing the request inputs.
@@ -305,35 +362,79 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
       })
   }
   const toggleAutoSyncModels = async (checked: boolean) => {
-    if (!provider) return
-    setModelSyncBusy(true)
+    if (!provider || locked || active.current !== operation) return
+    const current = transition('toggling')
     try {
       await run(() => api(`/api/v1/providers/${provider.id}/model-sync`, {
         method: 'PUT',
         body: JSON.stringify({ enabled: checked }),
-      }), ['providers'])
+      }), ['providers'], current)
+      if (!current()) return
       setAutoSyncModels(checked)
       notify(checked ? t('providerModelAutoSyncEnabled') : t('providerModelAutoSyncDisabled'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (current()) notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setModelSyncBusy(false)
+      if (current()) transition('idle')
+    }
+  }
+  const mergeSyncedModels = (models: string[]) => {
+    // Preserve additions against the last applied catalog, not the opening
+    // snapshot. As before, every model returned by the sync is included.
+    const previous = syncedModels.current
+    syncedModels.current = new Set(models)
+    setModels((draft) => [...new Set([...models, ...draft.filter((model) => !previous.has(model))])])
+  }
+  const refreshCatalog = async () => {
+    if (await refresh(undefined, ['providers', 'routes'], { background: true }) === false) {
+      throw new Error('Workspace refresh superseded')
     }
   }
   // Reports how a sync job ended, once: a cancelled one changed nothing, a
   // failed one says why, and an applied one re-reads the lists it changed.
-  const settleModelSync = async (job: ModelSyncJob) => {
+  const settleModelSync = async (job: ModelSyncJob, session = modelSyncSession.current) => {
+    if (pendingModelSync.get(job.providerId)?.owner !== session) return
     const result = job.result
-    if (job.phase !== 'done' || !result) {
-      notify(job.phase === 'cancelled' ? t('providerModelSyncCancelled') : job.error || t('providerModelSyncFailed'))
+    if (job.phase === 'cancelled') {
+      pendingModelSync.delete(job.providerId)
+      transition('idle')
+      notify(t('providerModelSyncCancelled'))
       return
     }
-    await run(async () => undefined, ['providers', 'routes'])
+    if (job.phase !== 'done' || !result) {
+      // A done job without a result is ambiguous. The gateway may have applied
+      // its catalog before a later runtime refresh failed, so never release the
+      // save lock against the dialog's opening snapshot.
+      pendingModelSync.set(job.providerId, { kind: 'merging', job, owner: session })
+      const current = transition('merging')
+      try {
+        await withRecoverableTimeout(refreshCatalog, MODEL_SYNC_MERGE_TIMEOUT_MS)
+        if (current()) transition('reloaded')
+      } catch {
+        if (current()) interruptSync()
+      }
+      return
+    }
+    pendingModelSync.set(job.providerId, { kind: 'merging', job, owner: session })
+    const current = transition('merging')
+    try {
+      await withRecoverableTimeout(
+        () => run(async () => undefined, ['providers', 'routes'], current),
+        MODEL_SYNC_MERGE_TIMEOUT_MS,
+      )
+    } catch (cause) {
+      // The completed job still carries the committed catalog.
+      if (current() && cause instanceof Error && cause.message === 'workspace refresh timed out') {
+        interruptSync()
+        return
+      }
+      if (current()) notify(cause instanceof Error ? cause.message : String(cause))
+    }
+    if (!current()) return
+    pendingModelSync.delete(job.providerId)
     setModelSyncRun({ status: modelSyncStatusOf(result.status) })
-    setModels((current) => [...new Set([
-      ...result.models,
-      ...current.filter((model) => !provider?.modelsList.includes(model)),
-    ])])
+    mergeSyncedModels(result.models)
+    transition('idle')
     if (job.error) {
       notify(job.error)
       return
@@ -348,58 +449,115 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   // The polling effect outlives renders; it settles through the latest reporter.
   const settleModelSyncRef = useRef(settleModelSync)
   settleModelSyncRef.current = settleModelSync
-  // Follows a job: a running one keeps being read, one that already ended is reported now.
-  const trackModelSync = (job: ModelSyncJob) => {
-    setModelSyncJob(job)
-    const running = job.phase === 'running'
-    if (!running) void settleModelSyncRef.current(job)
-    return running
-  }
-  const syncModelsNow = async () => {
-    if (!provider) return
-    setModelSyncBusy(true)
+  const requestModelSync = async (method: 'POST' | 'DELETE') => {
+    if (!provider || active.current !== operation) return
+    const providerId = provider.id
+    const session = modelSyncSession.current
+    const cancelling = method === 'DELETE'
+    if (cancelling ? operation.kind !== 'polling' : locked) return
+    const current = transition(cancelling ? 'cancelling' : 'starting')
+    pendingModelSync.set(providerId, { kind: cancelling ? 'cancelling' : 'tracking', job: modelSyncJob, owner: session })
     try {
-      // The gateway runs the sync as a job: the request answers at once and
-      // the effect below follows the per-key progress.
-      trackModelSync(mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${provider.id}/models/sync`, { method: 'POST' })))
+      const job = mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${providerId}/models/sync`, { method }))
+      if (pendingModelSync.get(providerId)?.owner !== session) return
+      pendingModelSync.set(providerId, { kind: job.phase === 'running' ? 'tracking' : 'merging', job, owner: session })
+      setModelSyncJob(job)
+      if (job.phase === 'cancelled') {
+        pendingModelSync.delete(providerId)
+        if (current()) {
+          transition('idle')
+          notify(t('providerModelSyncCancelled'))
+        }
+        return
+      }
+      if (!current()) return
+      if (job.phase === 'running') transition('polling')
+      else void settleModelSyncRef.current(job, session)
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setModelSyncBusy(false)
-    }
-  }
-  const cancelModelSync = async () => {
-    if (!modelSyncJob) return
-    setModelSyncBusy(true)
-    try {
-      trackModelSync(mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${modelSyncJob.providerId}/models/sync`, { method: 'DELETE' })))
-    } catch (cause) {
-      notify(cause instanceof ApiError && cause.status === 409
+      if (pendingModelSync.get(providerId)?.owner !== session) return
+      const explicitFailure = cause instanceof ApiError && cause.status >= 400 && cause.status < 500
+      if (cancelling && cause instanceof ApiError && cause.status === 409) {
+        pendingModelSync.set(providerId, { kind: 'tracking', job: modelSyncJob, owner: session })
+      } else if (!cancelling && !explicitFailure) {
+        // The POST may have been accepted even though its response was lost.
+        pendingModelSync.set(providerId, { kind: 'tracking', job: modelSyncJob, owner: session })
+        if (!modelSyncJob) {
+          const synthetic: ModelSyncJob = { providerId, startedAt: '', phase: 'running', keys: [], result: null, error: '' }
+          setModelSyncJob(synthetic)
+        }
+      } else {
+        pendingModelSync.delete(providerId)
+      }
+      if (!current()) return
+      transition(cancelling || (!explicitFailure && !cancelling) ? 'polling' : 'idle')
+      notify(cancelling && cause instanceof ApiError && cause.status === 409
         ? t('syncCancelConflict')
         : cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setModelSyncBusy(false)
     }
   }
-  const syncRunning = modelSyncJob !== null && modelSyncJob.phase === 'running'
+  const syncRunning = operation.kind === 'polling' || operation.kind === 'cancelling'
   const syncProviderId = modelSyncJob?.providerId ?? null
+  const interrupted = operation.kind === 'interrupted'
+  const interruptSync = () => {
+    if (provider) pendingModelSync.set(provider.id, { kind: 'tracking', job: modelSyncJob, owner: modelSyncSession.current })
+    transition('interrupted')
+    setAdvancedOpen(true)
+    setAutoSyncOpen(true)
+    notify(t('providerModelSyncInterrupted'))
+  }
+  // A missing job has no result to merge. Read the refreshed workspace after
+  // React commits it, since the dialog's original provider prop is a snapshot.
+  useLayoutEffect(() => {
+    if (operation.kind !== 'reloaded' || active.current !== operation) return
+    const fresh = providers.find((item) => item.id === syncProviderId)
+    if (!fresh) return interruptSync()
+    const pending = pendingModelSync.get(fresh.id)
+    mergeSyncedModels(fresh.modelsList)
+    setModelSyncRun({ status: fresh.modelSyncStatus ?? null })
+    pendingModelSync.delete(fresh.id)
+    transition('idle')
+    if (pending?.job?.error) notify(pending.job.error)
+  }, [operation, providers, syncProviderId])
   useEffect(() => {
     // Pause during DELETE so a conflict resumes with a fresh status read.
-    if (!syncRunning || syncProviderId === null || modelSyncBusy) return
-    return pollSyncJob(
+    if (operation.kind !== 'polling' || syncProviderId === null || active.current !== operation) return
+    const controller = new AbortController()
+    const stop = pollSyncJob(
       async () => {
-        const job = await api<ApiModelSyncJob | null>(`/api/v1/providers/${syncProviderId}/models/sync`)
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
+        const job = await api<ApiModelSyncJob | null>(`/api/v1/providers/${syncProviderId}/models/sync`, { signal })
         return job && mapModelSyncJob(job)
       },
-      trackModelSync,
-      () => {
-        setModelSyncJob(null)
-        notify(t('syncStatusUnavailable'))
+      (job) => {
+        if (active.current !== operation) return false
+        pendingModelSync.set(syncProviderId, { kind: job.phase === 'running' ? 'tracking' : 'merging', job, owner: modelSyncSession.current })
+        setModelSyncJob(job)
+        if (job.phase === 'running') return true
+        void settleModelSyncRef.current(job)
+        return false
       },
+      async (reason) => {
+        if (active.current !== operation) return
+        // A timed-out job could still commit. Offer a status retry even if
+        // the background workspace refresh is also stalled.
+        if (reason === 'interrupted') {
+          interruptSync()
+          void refresh(undefined, ['providers', 'routes'], { background: true }).catch(() => {})
+          return
+        }
+        const current = transition('merging')
+        pendingModelSync.set(syncProviderId, { kind: 'merging', job: modelSyncJob, owner: modelSyncSession.current })
+        try {
+          await withRecoverableTimeout(refreshCatalog, MODEL_SYNC_MERGE_TIMEOUT_MS)
+          if (current()) transition('reloaded')
+        } catch {
+          if (current()) interruptSync()
+        }
+      },
+      MODEL_SYNC_TIMEOUT_MS,
     )
-    // `trackModelSync` only sets state and calls the ref above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncRunning, syncProviderId, modelSyncBusy])
+    return () => { stop(); controller.abort() }
+  }, [operation, syncProviderId, open])
   const applyFetch = () => {
     if (!selectedModels.length) return
     setModels((current) => addSelectedModels(current, selectedModels))
@@ -499,9 +657,8 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     setExpandedScopes((current) => current && current.filter((item) => item !== id))
     setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, scopeError: null } : key))
   }
-  const busy = saving || runs.length > 0
   const missingPool = pools !== null && proxyPoolId !== null && !pools.some((pool) => pool.id === proxyPoolId)
-  const canSubmit = () => !busy && poolsCurrent() && !missingPool
+  const canSubmit = () => !locked && poolsCurrent() && !missingPool
   const changePool = (value: string) => {
     if (busy || !poolsCurrent() || !pools) return
     if (value === 'direct') {
@@ -513,7 +670,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (!canSubmit()) return
+    if (active.current !== operation || !canSubmit()) return
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
@@ -522,21 +679,28 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     if (!models.length) { notify(t('modelsRequired')); return }
     const rewriteIssues = validateRewrite(rewrite)
     if (rewriteIssues.length) { notify(t(rewriteIssues[0].key, rewriteIssues[0].values)); return }
-    // Single-address channels keep only the first address; keys of dropped
-    // addresses are deleted by the endpoint cascade, so never submit them.
-    // Stored keys with a new value are replaced in place by key id; blank
-    // stored keys keep their row and model scope.
-    const { activeDrafts, submitKeys, wireKeys, removed } = planProviderKeySave(keyDrafts, endpointDrafts, mode, removedKeyIds, Boolean(provider))
-    if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
-      notify(t('apiKeyRequired'))
-      return
+    const current = transition('saving')
+    try {
+      // Single-address channels keep only the first address; keys of dropped
+      // addresses are deleted by the endpoint cascade, so never submit them.
+      // Stored keys with a new value are replaced in place by key id; blank
+      // stored keys keep their row and model scope.
+      const { activeDrafts, submitKeys, wireKeys, removed } = planProviderKeySave(keyDrafts, endpointDrafts, mode, removedKeyIds, Boolean(provider))
+      if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
+        notify(t('apiKeyRequired'))
+        return
+      }
+      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({
+        id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), endpointRequiresEdit: entry.endpointRequiresEdit,
+        keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })),
+      }))
+      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
+      await onSave(saved, wireKeys, removed)
+    } catch (cause) {
+      if (current()) notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (current()) transition('idle')
     }
-    const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({
-      id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), endpointRequiresEdit: entry.endpointRequiresEdit,
-      keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })),
-    }))
-    const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
-    await onSave(saved, wireKeys, removed)
   }
   const openGroupManager = () => setGroupOpen(true)
   const groupLabel = (id: string) => {
@@ -623,6 +787,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   )
   if (!open) return null
   const closeDialog = () => {
+    active.current = null
     probes.reset()
     setRuns([])
     onClose()
@@ -807,7 +972,8 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
             {autoSyncOpen && <div className="provider-advanced-option-body">
               <div className="provider-model-sync-copy">
                 {/* While a job runs its per-key lines say more than the stored status of the sync before it. */}
-                {syncStatusText && !syncRunning && <small className="key-scope-error">{syncStatusText}</small>}
+                {interrupted && <small className="key-scope-error">{t('providerModelSyncInterrupted')}</small>}
+                {syncStatusText && !syncRunning && !interrupted && <small className="key-scope-error">{syncStatusText}</small>}
                 {/* Each key reports on its own while the slower ones are still being probed. */}
                 {syncRunning && (
                   <ul className="provider-model-sync-progress">
@@ -827,12 +993,17 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
                   </ul>
                 )}
               </div>
-              <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={modelSyncBusy || busy} />
-              <button type="button" className="button secondary" disabled={modelSyncBusy || busy || syncRunning} onClick={() => { void syncModelsNow() }}>
-                <RefreshCw className={modelSyncBusy || syncRunning ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
+              <Toggle label={t('providerModelAutoSync')} checked={autoSyncModels} onChange={() => { void toggleAutoSyncModels(!autoSyncModels) }} disabled={locked} />
+              {interrupted && (
+                <button type="button" className="button secondary" onClick={() => { if (active.current === operation) transition('polling') }}>
+                  <RefreshCw size={13} />{t('retry')}
+                </button>
+              )}
+              <button type="button" className="button secondary" disabled={locked} onClick={() => { void requestModelSync('POST') }}>
+                <RefreshCw className={syncRunning || operation.kind === 'starting' || operation.kind === 'merging' ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
               </button>
               {syncRunning && (
-                <button type="button" className="button secondary" disabled={modelSyncBusy} onClick={() => { void cancelModelSync() }}>
+                <button type="button" className="button secondary" disabled={operation.kind === 'cancelling'} onClick={() => { void requestModelSync('DELETE') }}>
                   {t('providerModelSyncCancel')}
                 </button>
               )}
