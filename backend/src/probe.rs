@@ -250,19 +250,23 @@ async fn probe_model_for_prompt(
         first_byte_seconds: snapshot.first_byte_timeout_seconds,
         stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
     });
+    let started = Instant::now();
+    let selection = match state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await
+    {
+        Ok(selection) => selection,
+        Err(cause) => return failure(started, "proxy", cause.to_string()),
+    };
     if provider.plugin_id.is_none() {
-        // Probes share the inference outbound path, including the proxy pool.
-        let selection = state
-            .proxies
-            .select(
-                &state.store,
-                &state.keys,
-                provider.proxy_pool_id,
-                snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
-                state.http(),
-            )
-            .await;
         let mut outcome = probe_model_with_prompt(
             &selection.client,
             provider,
@@ -287,19 +291,6 @@ async fn probe_model_for_prompt(
         outcome.headers = headers;
         return outcome;
     }
-    // Plugin-backed providers select their proxy ONCE here; provider_fetch
-    // reuses this client so the recorded entry is the one actually used.
-    let selection = state
-        .proxies
-        .select(
-            &state.store,
-            &state.keys,
-            provider.proxy_pool_id,
-            snapshot.proxy_pool_enabled,
-            snapshot.connect_timeout_seconds,
-            state.http(),
-        )
-        .await;
     let mut request = ChatRequest {
         model: spec.model.to_string(),
         messages: vec![Message::new(Role::User, spec.prompt)],

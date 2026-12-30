@@ -1274,11 +1274,7 @@ pub async fn relay(
                                     })
                                     .collect::<HeaderMap>()
                             });
-                        attempts_used += 1;
-                        guard.observe_attempt(provider.id, model);
-                        let attempt_started = Instant::now();
-                        let inflight = state.routing_stats.inflight_slot(provider.id);
-                        let selection = state
+                        let selection = match state
                             .proxies
                             .select(
                                 &state.store,
@@ -1288,7 +1284,23 @@ pub async fn relay(
                                 snapshot.connect_timeout_seconds,
                                 state.http(),
                             )
-                            .await;
+                            .await
+                        {
+                            Ok(selection) => selection,
+                            Err(cause) => {
+                                if guard.complete("failed", 0, 0, None).await.is_err() {
+                                    return error(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "request settlement failed",
+                                    );
+                                }
+                                return error(StatusCode::SERVICE_UNAVAILABLE, cause.to_string());
+                            }
+                        };
+                        attempts_used += 1;
+                        guard.observe_attempt(provider.id, model);
+                        let attempt_started = Instant::now();
+                        let inflight = state.routing_stats.inflight_slot(provider.id);
                         let upstream = if provider.plugin_id.is_some() {
                             crate::plugin::provider_fetch(
                                 &state,

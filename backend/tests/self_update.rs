@@ -1165,7 +1165,8 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
             10,
             reqwest::Client::new(),
         )
-        .await;
+        .await
+        .unwrap();
     assert!(
         selection.entry_id.is_some(),
         "initial selection fell back to direct"
@@ -1234,7 +1235,8 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
             10,
             reqwest::Client::new(),
         )
-        .await;
+        .await
+        .unwrap();
     assert!(
         selection.entry_id.is_some(),
         "selection fell back to direct after recovery"

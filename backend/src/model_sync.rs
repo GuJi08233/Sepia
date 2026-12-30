@@ -512,7 +512,8 @@ async fn discover_with_key(
             snapshot.connect_timeout_seconds,
             state.http(),
         )
-        .await;
+        .await
+        .map_err(|error| error.to_string())?;
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(state, provider, secret, &selection).await
     } else {

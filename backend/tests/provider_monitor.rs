@@ -206,8 +206,7 @@ struct MonitorFixture {
 
 impl MonitorFixture {
     async fn new(router: Router) -> Self {
-        // The same listener can answer both absolute-form proxy requests and
-        // origin-form requests when the pool falls back to a direct connection.
+        // The listener sees both proxied requests and any accidental direct probes.
         let (fixture, listener) = Self::loopback(2).await;
         tokio::spawn(axum::serve(listener, router).into_future());
         fixture.seed_failure().await;
@@ -502,9 +501,9 @@ async fn mixed_connect_407_and_http_407_skip_provider() {
 }
 
 #[tokio::test]
-async fn trailing_connect_407_preserves_provider_503_and_latency() {
-    let (fixture, listener) = MonitorFixture::loopback(2).await;
-    fixture.set_probes(&["http:", "https:"]).await;
+async fn proxy_exhaustion_after_connect_407_preserves_provider_503_and_latency() {
+    let (fixture, listener) = MonitorFixture::loopback(1).await;
+    fixture.set_probes(&["http:", "https:", "http:"]).await;
     let serve = async {
         let mut first = proxy_request(&listener, "GET http:").await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -529,6 +528,7 @@ async fn trailing_connect_407_preserves_provider_503_and_latency() {
     assert_eq!(history[0].latency_ms, monitor.last_latency_ms);
     let health = fixture.health().await;
     assert_eq!(health.consecutive_failures, 1);
+    assert!(health.cooldown_until.is_some());
     assert!(health.last_error.contains("407"));
 }
 
@@ -608,14 +608,67 @@ async fn proxied_503_and_200_clear_proxy_failures_and_set_provider_status() {
 }
 
 #[tokio::test]
-async fn proxy_407_continues_to_next_provider_address_after_cooldown() {
+async fn last_proxy_cooling_skips_remaining_addresses_without_direct_probes() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    let fixture = MonitorFixture::new(Router::new().fallback(move |uri: axum::http::Uri| {
+        recorded.lock().unwrap().push(uri.path().to_string());
+        async { StatusCode::PROXY_AUTHENTICATION_REQUIRED }
+    }))
+    .await;
+    fixture.set_probes(&["http:", "http:"]).await;
+    let before = fixture.monitor().await;
+
+    assert!(!fixture.check(&[]).await);
+    assert!(fixture.health().await.cooldown_until.is_some());
+    // A new check with no eligible proxy must also leave the provider alone.
+    assert!(!fixture.check(&[]).await);
+    assert_eq!(&*hits.lock().unwrap(), &["/probe-0"]);
+    assert_eq!(
+        serde_json::json!(fixture.monitor().await),
+        serde_json::json!(before)
+    );
+    assert!(
+        fixture
+            .state
+            .store
+            .provider_monitor_history(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn proxy_407_continues_to_next_address_through_another_proxy() {
     let fixture = MonitorFixture::with_responses(&[
         StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-        StatusCode::OK,
+        StatusCode::BAD_GATEWAY,
     ])
     .await;
+    let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    fixture
+        .state
+        .store
+        .add_proxy_entry(
+            fixture.pool_id,
+            "http",
+            "127.0.0.1",
+            i64::from(second.local_addr().unwrap().port()),
+            "",
+            None,
+            &fixture.state.keys,
+        )
+        .await
+        .unwrap();
+    let serve = async {
+        let prefix = format!("GET {}/probe-1 ", fixture.provider.endpoint);
+        let mut socket = proxy_request(&second, &prefix).await;
+        reply(&mut socket, StatusCode::OK).await;
+    };
 
-    assert!(fixture.check(&[]).await);
+    let (changed, ()) = tokio::join!(fixture.check(&[]), serve);
+    assert!(changed);
     assert!(fixture.health().await.cooldown_until.is_some());
     let monitor = fixture.monitor().await;
     assert_eq!(monitor.status, "online");

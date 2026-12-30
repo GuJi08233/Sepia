@@ -7,7 +7,7 @@
 use axum::{Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
-    proxy::ProxyRuntime,
+    proxy::{ProxyRuntime, ProxySelectError},
     server::{AppState, app},
     updates::ProviderUpdate,
 };
@@ -305,6 +305,7 @@ async fn default_plugin_selections_do_not_consume_provider_round_robin_slots() {
                     reqwest::Client::new(),
                 )
                 .await
+                .unwrap()
                 .entry_id
                 .unwrap(),
         );
@@ -458,14 +459,19 @@ async fn pool_and_entry_validation_and_secret_lifecycle() {
         .await
         .unwrap();
     let runtime = ProxyRuntime::shared();
-    let direct = reqwest::Client::new();
-    let selection = runtime
-        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
-        .await;
-    assert!(
-        selection.entry_id.is_none(),
-        "disabled entry falls back to direct"
-    );
+    assert!(matches!(
+        runtime
+            .select(
+                &store,
+                &keys,
+                Some(pool.id),
+                true,
+                10,
+                reqwest::Client::new()
+            )
+            .await,
+        Err(ProxySelectError::NoCandidates)
+    ));
 
     // Deleting an entry then the pool succeeds; unknown ids error.
     store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
@@ -477,7 +483,7 @@ async fn pool_and_entry_validation_and_secret_lifecycle() {
 }
 
 #[tokio::test]
-async fn passive_health_ejects_then_recovers_and_selection_falls_back() {
+async fn passive_health_ejects_then_recovers_without_bypassing_the_pool() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("health.db"))
         .await
@@ -503,10 +509,11 @@ async fn passive_health_ejects_then_recovers_and_selection_falls_back() {
     assert!(health[&entry.id].cooldown_until.is_none());
     let selection = runtime
         .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(selection.entry_id, Some(entry.id));
 
-    // Third failure ejects: cooldown set, selection falls back to direct.
+    // The third failure ejects the only candidate.
     store
         .record_proxy_outcome(entry.id, false, 5, "connect error", 3, 60)
         .await
@@ -514,13 +521,12 @@ async fn passive_health_ejects_then_recovers_and_selection_falls_back() {
     let health = store.proxy_health(pool.id).await.unwrap();
     assert_eq!(health[&entry.id].consecutive_failures, 3);
     assert!(health[&entry.id].cooldown_until.is_some());
-    let selection = runtime
-        .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
-        .await;
-    assert!(
-        selection.entry_id.is_none(),
-        "ejected entry falls back to direct"
-    );
+    assert!(matches!(
+        runtime
+            .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
+            .await,
+        Err(ProxySelectError::NoCandidates)
+    ));
 
     // A success clears the streak and cooldown; selectable again.
     store
@@ -533,18 +539,21 @@ async fn passive_health_ejects_then_recovers_and_selection_falls_back() {
     assert_eq!(health[&entry.id].last_latency_ms, Some(12));
     let selection = runtime
         .select(&store, &keys, Some(pool.id), true, 10, direct.clone())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(selection.entry_id, Some(entry.id));
 
     // The master switch off always connects directly even with a healthy entry.
     let selection = runtime
         .select(&store, &keys, Some(pool.id), false, 10, direct.clone())
-        .await;
+        .await
+        .unwrap();
     assert!(selection.entry_id.is_none());
     // No binding also connects directly.
     let selection = runtime
         .select(&store, &keys, None, true, 10, direct.clone())
-        .await;
+        .await
+        .unwrap();
     assert!(selection.entry_id.is_none());
 }
 
@@ -1861,6 +1870,209 @@ async fn single_key_provider_on_pool(
         .await
         .unwrap();
     (provider.id, plaintext)
+}
+
+#[tokio::test]
+async fn empty_and_cooling_bound_pool_never_sends_direct() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("empty.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("bound", 1, 60).await.unwrap();
+    let (direct, direct_hits) = forward_proxy().await;
+    let (proxy, proxy_hits) = forward_proxy().await;
+    let (_, plaintext) =
+        single_key_provider_on_pool(&store, &keys, &format!("http://{direct}"), Some(pool.id))
+            .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state)).await;
+    let send = async || {
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&plaintext)
+            .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    assert_eq!(send().await, 503);
+    let entry = store
+        .add_proxy_entry(
+            pool.id,
+            "http",
+            "127.0.0.1",
+            i64::from(proxy.port()),
+            "",
+            None,
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .record_proxy_outcome(entry.id, false, 5, "connect", 1, 60)
+        .await
+        .unwrap();
+    assert_eq!(send().await, 503);
+    assert!(direct_hits.0.lock().unwrap().is_empty());
+    assert!(proxy_hits.0.lock().unwrap().is_empty());
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.status, "failed");
+        assert!(store.attempts(&request.id).await.unwrap().is_empty());
+    }
+    store
+        .record_proxy_outcome(entry.id, true, 5, "", 1, 60)
+        .await
+        .unwrap();
+    assert_eq!(send().await, 200);
+    assert_eq!(proxy_hits.0.lock().unwrap().len(), 1);
+    assert!(direct_hits.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bad_entry_does_not_erase_healthy_candidates() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mixed.db");
+    let store = Store::connect(&path).await.unwrap();
+    let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("mixed", 3, 60).await.unwrap();
+    let (direct, direct_hits) = forward_proxy().await;
+    let (first, first_hits) = forward_proxy().await;
+    let (second, second_hits) = forward_proxy().await;
+    let mut ids = Vec::new();
+    for addr in [first, second, direct] {
+        ids.push(
+            store
+                .add_proxy_entry(
+                    pool.id,
+                    "http",
+                    "127.0.0.1",
+                    i64::from(addr.port()),
+                    "",
+                    None,
+                    &keys,
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let (_, plaintext) =
+        single_key_provider_on_pool(&store, &keys, &format!("http://{direct}"), Some(pool.id))
+            .await;
+    store
+        .set_setting("proxy_pool_enabled", &json!(true))
+        .await
+        .unwrap();
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    state.snapshots.refresh(&store).await.unwrap();
+    let address = serve(app(state.clone())).await;
+    let send = async || {
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&plaintext)
+            .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    // Corrupt one stored row at a time without constructing any credentials.
+    for (index, id) in ids.iter().enumerate() {
+        sqlx::query(
+            "UPDATE proxy_entries SET secret_nonce = host, secret_ciphertext = host WHERE id = ?",
+        )
+        .bind(*id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let healthy: Vec<_> = ids.iter().copied().filter(|other| other != id).collect();
+        let runtime = ProxyRuntime::shared();
+        for expected in healthy.iter().cycle().take(4) {
+            let selection = runtime
+                .select(
+                    &store,
+                    &keys,
+                    Some(pool.id),
+                    true,
+                    5,
+                    reqwest::Client::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(selection.entry_id, Some(*expected));
+        }
+        if index == 2 {
+            assert_eq!(send().await, 200);
+            assert_eq!(send().await, 200);
+            assert_eq!(first_hits.0.lock().unwrap().len(), 1);
+            assert_eq!(second_hits.0.lock().unwrap().len(), 1);
+            assert!(!store.proxy_health(pool.id).await.unwrap().contains_key(id));
+        }
+        sqlx::query(
+            "UPDATE proxy_entries SET secret_nonce = NULL, secret_ciphertext = NULL WHERE id = ?",
+        )
+        .bind(*id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    assert!(direct_hits.0.lock().unwrap().is_empty());
+
+    sqlx::query("UPDATE proxy_entries SET secret_nonce = host, secret_ciphertext = host")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        state
+            .proxies
+            .select(&store, &keys, Some(pool.id), true, 5, state.http())
+            .await,
+        Err(ProxySelectError::Unreadable)
+    ));
+    assert!(
+        store
+            .candidates(pool.id, &keys, &Default::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(send().await, 503);
+    assert!(direct_hits.0.lock().unwrap().is_empty());
+    assert_eq!(first_hits.0.lock().unwrap().len(), 1);
+    assert_eq!(second_hits.0.lock().unwrap().len(), 1);
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let failed: Vec<_> = requests.iter().filter(|r| r.status == "failed").collect();
+    assert_eq!(failed.len(), 1);
+    assert!(store.attempts(&failed[0].id).await.unwrap().is_empty());
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+
+    let other = store.create_proxy_pool("other", 3, 60).await.unwrap();
+    let fallback = store
+        .add_proxy_entry(other.id, "http", "127.0.0.1", 8150, "", None, &keys)
+        .await
+        .unwrap();
+    let default = state
+        .proxies
+        .select_default(&store, &keys, true, 5, false, state.http())
+        .await;
+    assert_eq!(default.entry_id, Some(fallback.id));
 }
 
 #[tokio::test]

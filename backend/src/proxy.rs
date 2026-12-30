@@ -8,8 +8,8 @@
 //!
 //! Health is passive: a connect/TLS/407 failure counts against the entry;
 //! `fail_threshold` consecutive failures eject it for `cooldown_seconds`; any
-//! success clears the streak. When no entry is healthy the caller falls back
-//! to a direct connection (never a hard failure caused by the pool itself).
+//! success clears the streak. An enabled, bound pool must have a usable
+//! candidate or selection fails before sending.
 //!
 //! reqwest attaches proxies at client level, so one client is built per entry
 //! and cached keyed by `(entry_id, url fingerprint, connect budget)`.
@@ -153,6 +153,68 @@ pub struct ProxySubscription {
     generation: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub enum ProxySelectError {
+    #[error("proxy unavailable (store)")]
+    Store,
+    #[error("proxy unavailable (pool missing)")]
+    PoolMissing,
+    #[error("proxy unavailable (no eligible entries)")]
+    NoCandidates,
+    #[error("proxy unavailable (unreadable entry)")]
+    Unreadable,
+    #[error("proxy unavailable (tunnel not ready)")]
+    TunnelUnavailable,
+    #[error("proxy unavailable (client build)")]
+    ClientBuild,
+}
+
+impl ProxySelectError {
+    fn warn(self, pool: Option<i64>, entry: Option<i64>) {
+        use std::sync::LazyLock;
+        use std::time::{Duration, Instant};
+        type Warnings = HashMap<(Option<i64>, Option<i64>, ProxySelectError), Instant>;
+        static WARNINGS: LazyLock<Mutex<Warnings>> = LazyLock::new(Mutex::default);
+        let mut warnings = WARNINGS.lock().unwrap();
+        let key = (pool, entry, self);
+        let recent = |at: &Instant| at.elapsed() < Duration::from_secs(60);
+        if warnings.get(&key).is_some_and(recent) {
+            return;
+        }
+        if warnings.len() >= 1024 {
+            warnings.retain(|_, at| recent(at));
+            if warnings.len() >= 1024 {
+                return;
+            }
+        }
+        warnings.insert(key, Instant::now());
+        drop(warnings);
+        eprintln!("{self} pool={pool:?} entry={entry:?}");
+    }
+}
+
+#[derive(Default)]
+struct CandidateSet {
+    disabled: bool,
+    entries: Vec<Candidate>,
+    unreadable: usize,
+    not_ready: usize,
+}
+
+impl CandidateSet {
+    fn available(self) -> Result<Vec<Candidate>, ProxySelectError> {
+        if self.entries.is_empty() {
+            if self.unreadable > 0 {
+                return Err(ProxySelectError::Unreadable);
+            }
+            if self.not_ready > 0 {
+                return Err(ProxySelectError::TunnelUnavailable);
+            }
+        }
+        Ok(self.entries)
+    }
+}
+
 /// A decrypted entry plus the pool's health policy, ready for selection.
 pub struct Candidate {
     pub entry_id: i64,
@@ -279,6 +341,8 @@ impl ProxyEntry {
             let user = percent_encode(&self.username);
             let pass = percent_encode(&password);
             url = format!("{}://{}:{}@{}:{}", self.scheme, user, pass, host, self.port);
+        } else if self.secret_nonce.is_some() || self.secret_ciphertext.is_some() {
+            return Err("incomplete proxy entry".into());
         } else if !self.username.is_empty() {
             url = format!(
                 "{}://{}@{}:{}",
@@ -630,12 +694,16 @@ impl Store {
         Ok(ids.into_iter().collect())
     }
 
-    /// Every tunnel entry across all pools, for the sing-box supervisor.
+    /// Only active same-pool subscriptions may contribute to the running group.
     pub async fn tunnel_entries(&self) -> Result<Vec<ProxyEntry>, String> {
         let rows = sqlx::query(
             "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
              enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
-             FROM proxy_entries WHERE tunnel_ciphertext IS NOT NULL ORDER BY id",
+             FROM proxy_entries e WHERE tunnel_ciphertext IS NOT NULL \
+             AND (e.subscription_id IS NULL OR EXISTS (\
+                 SELECT 1 FROM proxy_subscriptions s WHERE s.id = e.subscription_id \
+                 AND s.pool_id = e.pool_id AND s.enabled = 1\
+             )) ORDER BY e.id",
         )
         .fetch_all(&self.pool)
         .await
@@ -876,14 +944,32 @@ impl Store {
         keys: &crate::KeyStore,
         tunnel_ready: &ReadyInlets,
     ) -> Result<Vec<Candidate>, String> {
+        self.candidate_set(pool_id, keys, tunnel_ready)
+            .await
+            .and_then(CandidateSet::available)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn candidate_set(
+        &self,
+        pool_id: i64,
+        keys: &crate::KeyStore,
+        tunnel_ready: &ReadyInlets,
+    ) -> Result<CandidateSet, ProxySelectError> {
         let pool = self
             .proxy_pool(pool_id)
-            .await?
-            .ok_or_else(|| String::from("proxy pool not found"))?;
+            .await
+            .map_err(|_| ProxySelectError::Store)?
+            .ok_or(ProxySelectError::PoolMissing)?;
+        let mut candidates = CandidateSet::default();
         if !pool.enabled {
-            return Ok(Vec::new());
+            candidates.disabled = true;
+            return Ok(candidates);
         }
-        let health = self.proxy_health(pool_id).await?;
+        let health = self
+            .proxy_health(pool_id)
+            .await
+            .map_err(|_| ProxySelectError::Store)?;
         let entries = sqlx::query(
             "SELECT e.* FROM proxy_entries e WHERE e.pool_id = ? AND e.enabled = 1 \
              AND (e.subscription_id IS NULL OR EXISTS (\
@@ -894,9 +980,8 @@ impl Store {
         .bind(pool_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| ProxySelectError::Store)?;
         let now = Utc::now();
-        let mut candidates = Vec::new();
         for entry in entries.into_iter().map(proxy_entry_from_row) {
             if let Some(state) = health.get(&entry.id)
                 && let Some(until) = &state.cooldown_until
@@ -905,8 +990,7 @@ impl Store {
             {
                 continue;
             }
-            // Tunnel nodes route through their sing-box inlet; an inlet that
-            // is not up yet is simply not a candidate (direct fallback).
+            // A tunnel is usable only at its currently assigned inlet.
             // socks5h: the target hostname must be resolved by the tunnel
             // exit, never on the gateway host (leak/pollution/unreachable).
             let url = if entry.is_tunnel {
@@ -914,13 +998,19 @@ impl Store {
                     .local_port
                     .filter(|&port| tunnel_ready.contains(&(entry.id, port)))
                 else {
+                    candidates.not_ready += 1;
                     continue;
                 };
                 format!("socks5h://127.0.0.1:{port}")
             } else {
-                entry.url(keys)?
+                let Ok(url) = entry.url(keys) else {
+                    candidates.unreadable += 1;
+                    ProxySelectError::Unreadable.warn(Some(pool_id), Some(entry.id));
+                    continue;
+                };
+                url
             };
-            candidates.push(Candidate {
+            candidates.entries.push(Candidate {
                 entry_id: entry.id,
                 url,
                 fail_threshold: pool.fail_threshold,
@@ -1451,9 +1541,8 @@ impl ProxyRuntime {
         self.inner.lock().unwrap().ready = ready;
     }
 
-    /// Pick the outbound client for one provider attempt. Returns a direct
-    /// selection when the pool switch is off, the provider has no binding, the
-    /// pool is disabled/missing, or no entry is currently healthy.
+    /// Direct access requires an unbound provider, a disabled master switch
+    /// or a disabled pool.
     pub async fn select(
         &self,
         store: &Store,
@@ -1462,7 +1551,7 @@ impl ProxyRuntime {
         enabled: bool,
         connect_seconds: u64,
         direct: reqwest::Client,
-    ) -> Selection {
+    ) -> Result<Selection, ProxySelectError> {
         self.select_with_client(store, keys, pool_id, enabled, direct, |candidate| {
             self.client_for(candidate, connect_seconds, false)
         })
@@ -1477,24 +1566,34 @@ impl ProxyRuntime {
         enabled: bool,
         direct: reqwest::Client,
         make_client: impl FnOnce(&Candidate) -> Result<reqwest::Client, String>,
-    ) -> Selection {
-        let Ok(Some(candidate)) = self.pick_candidate(store, keys, pool_id, enabled).await else {
-            return Selection::direct(direct);
+    ) -> Result<Selection, ProxySelectError> {
+        let Some(pool_id) = pool_id.filter(|_| enabled) else {
+            return Ok(Selection::direct(direct));
         };
-        match make_client(&candidate) {
-            Ok(client) => Selection {
-                client,
-                entry_id: Some(candidate.entry_id),
-                fail_threshold: candidate.fail_threshold,
-                cooldown_seconds: candidate.cooldown_seconds,
-            },
-            // A malformed proxy URL must not take the request down; fall back
-            // to direct and let the operator fix the entry.
-            Err(message) => {
-                eprintln!("proxy entry {} unusable: {message}", candidate.entry_id);
-                Selection::direct(direct)
-            }
+        let ready = self.tunnel_ready();
+        let candidates = store.candidate_set(pool_id, keys, &ready).await?;
+        if candidates.disabled {
+            return Ok(Selection::direct(direct));
         }
+        let candidates = candidates.available()?;
+        if candidates.is_empty() {
+            return Err(ProxySelectError::NoCandidates);
+        }
+        let index = {
+            let mut inner = self.inner.lock().unwrap();
+            let cursor = inner.cursors.entry(pool_id).or_insert(0);
+            let index = *cursor % candidates.len();
+            *cursor = cursor.wrapping_add(1);
+            index
+        };
+        let candidate = &candidates[index];
+        let client = make_client(candidate).map_err(|_| ProxySelectError::ClientBuild)?;
+        Ok(Selection {
+            client,
+            entry_id: Some(candidate.entry_id),
+            fail_threshold: candidate.fail_threshold,
+            cooldown_seconds: candidate.cooldown_seconds,
+        })
     }
 
     // None is an intentional direct connection. Only HTTP may also fall back
@@ -1580,13 +1679,24 @@ impl ProxyRuntime {
         }
         let pools = match store.proxy_pools().await {
             Ok(pools) => pools,
-            Err(_) => return Selection::direct(direct),
+            Err(_) => {
+                ProxySelectError::Store.warn(None, None);
+                return Selection::direct(direct);
+            }
         };
         for pool in pools.into_iter().filter(|pool| pool.enabled) {
             let ready = self.tunnel_ready();
-            let candidates = match store.candidates(pool.id, keys, &ready).await {
-                Ok(candidates) if !candidates.is_empty() => candidates,
-                _ => continue,
+            let candidates = match store
+                .candidate_set(pool.id, keys, &ready)
+                .await
+                .and_then(CandidateSet::available)
+            {
+                Ok(candidates) if candidates.is_empty() => continue,
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    error.warn(Some(pool.id), None);
+                    continue;
+                }
             };
             let index = {
                 let mut inner = self.inner.lock().unwrap();
@@ -1604,6 +1714,7 @@ impl ProxyRuntime {
                     cooldown_seconds: candidate.cooldown_seconds,
                 };
             }
+            ProxySelectError::ClientBuild.warn(Some(pool.id), Some(candidate.entry_id));
         }
         Selection::direct(direct)
     }
@@ -1759,5 +1870,61 @@ fn proxy_entry_from_row(row: sqlx::any::AnyRow) -> ProxyEntry {
         tunnel_ciphertext: row.get("tunnel_ciphertext"),
         secret_nonce: nonce,
         secret_ciphertext: ciphertext,
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bound_pool_fault_never_sends_direct() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("selection.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let pool = store.create_proxy_pool("bound", 3, 60).await.unwrap();
+        let runtime = ProxyRuntime::shared();
+        let select = || {
+            runtime.select(
+                &store,
+                &keys,
+                Some(pool.id),
+                true,
+                5,
+                reqwest::Client::new(),
+            )
+        };
+        assert!(matches!(
+            select().await,
+            Err(ProxySelectError::NoCandidates)
+        ));
+        store
+            .add_proxy_entry(pool.id, "http", "127.0.0.1", 8111, "", None, &keys)
+            .await
+            .unwrap();
+        assert!(matches!(
+            runtime
+                .select_with_client(
+                    &store,
+                    &keys,
+                    Some(pool.id),
+                    true,
+                    reqwest::Client::new(),
+                    |_| Err(String::new())
+                )
+                .await,
+            Err(ProxySelectError::ClientBuild)
+        ));
+        store.set_proxy_pool_enabled(pool.id, false).await.unwrap();
+        assert!(select().await.unwrap().entry_id.is_none());
+        store.delete_proxy_pool(pool.id).await.unwrap();
+        assert!(matches!(select().await, Err(ProxySelectError::PoolMissing)));
+        sqlx::query("DROP TABLE proxy_entries")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(select().await, Err(ProxySelectError::Store)));
     }
 }

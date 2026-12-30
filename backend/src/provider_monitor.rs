@@ -1,4 +1,4 @@
-use crate::{Provider, server::AppState, store::ProviderMonitor};
+use crate::{Provider, proxy::ProxySelectError, server::AppState, store::ProviderMonitor};
 use chrono::Utc;
 use serde_json::Value;
 use std::{
@@ -9,6 +9,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::time::Instant;
 
 fn setting_u64(settings: &HashMap<String, Value>, key: &str) -> Option<u64> {
     settings.get(key).and_then(Value::as_u64)
@@ -48,8 +49,15 @@ fn is_connect_407(error: &reqwest::Error) -> bool {
     false
 }
 
-fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
-    let Some(last_checked_at) = monitor.last_checked_at.as_deref() else {
+fn is_due(
+    last_checked_at: Option<&str>,
+    last_skipped: Option<Instant>,
+    interval_seconds: i64,
+) -> bool {
+    if last_skipped.is_some_and(|at| at.elapsed().as_secs() < interval_seconds as u64) {
+        return false;
+    }
+    let Some(last_checked_at) = last_checked_at else {
         return true;
     };
     let Ok(last_checked_at) = chrono::DateTime::parse_from_rfc3339(last_checked_at) else {
@@ -64,10 +72,23 @@ fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
 pub async fn check_provider(
     state: &AppState,
     provider: Provider,
-    monitor: ProviderMonitor,
+    mut monitor: ProviderMonitor,
     timeout_seconds: i64,
     exempt_codes: &[u16],
 ) -> Result<bool, String> {
+    monitor.timeout_seconds = timeout_seconds;
+    let changed = run_check(state, provider, monitor, exempt_codes).await?;
+    Ok(changed.unwrap_or(false))
+}
+
+// None means the proxy prevented a provider observation. Only recorded
+// checks advance last_checked_at or report a status change.
+async fn run_check(
+    state: &AppState,
+    provider: Provider,
+    monitor: ProviderMonitor,
+    exempt_codes: &[u16],
+) -> Result<Option<bool>, String> {
     let addresses = state.store.provider_endpoints(provider.id).await?;
     let endpoints: Vec<String> = if addresses.is_empty() {
         vec![provider.endpoint.clone()]
@@ -77,9 +98,8 @@ pub async fn check_provider(
             .map(|address| address.endpoint)
             .collect()
     };
-    let mut last_error = Some("no usable HTTP(S) provider address".to_string());
+    let mut last_error = None;
     let mut last_latency = None;
-    let mut proxy_auth_failures = 0;
     for endpoint in &endpoints {
         // Availability is a property of the host, not of one API route: strip
         // the trailing protocol version segment exactly like inference's
@@ -90,7 +110,8 @@ pub async fn check_provider(
         let parsed = match reqwest::Url::parse(&base) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => url,
             _ => {
-                last_error = Some("provider monitor requires an HTTP(S) endpoint".into());
+                last_error
+                    .get_or_insert_with(|| "provider monitor requires an HTTP(S) endpoint".into());
                 continue;
             }
         };
@@ -120,11 +141,18 @@ pub async fn check_provider(
                 },
             )
             .await;
+        let selection = match selection {
+            Ok(selection) => selection,
+            // A later selection failure cannot invalidate an earlier probe.
+            Err(_) if last_latency.is_some() => break,
+            Err(ProxySelectError::NoCandidates) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
         let started = std::time::Instant::now();
         let mut request = selection
             .client
             .get(parsed)
-            .timeout(Duration::from_secs(timeout_seconds as u64));
+            .timeout(Duration::from_secs(monitor.timeout_seconds as u64));
         for (name, value) in crate::rewrite::header_pairs(&provider.rewrite) {
             request = request.header(name, value);
         }
@@ -150,7 +178,6 @@ pub async fn check_provider(
                     "proxy returned HTTP 407",
                 )
                 .await;
-            proxy_auth_failures += 1;
             continue;
         }
         let response = match result {
@@ -193,10 +220,8 @@ pub async fn check_provider(
         }
         last_error = error;
     }
-    // A proxy challenge says nothing about the provider. Preserve any actual
-    // provider result from another address, or leave the monitor untouched.
-    if proxy_auth_failures == endpoints.len() {
-        return Ok(false);
+    if last_latency.is_none() && last_error.is_none() {
+        return Ok(None);
     }
     let ok = last_error.is_none();
     let (_, changed) = state
@@ -210,11 +235,12 @@ pub async fn check_provider(
             monitor.recovery_threshold,
         )
         .await?;
-    Ok(changed)
+    Ok(Some(changed))
 }
 
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
+        let mut skipped_at = HashMap::new();
         loop {
             let settings = match state.store.settings().await {
                 Ok(settings) => settings,
@@ -234,14 +260,19 @@ pub fn spawn(state: AppState) {
             };
             let mut checked = false;
             let mut changed = false;
-            for mut monitor in monitors.into_iter().filter(|monitor| {
+            // Carry skips only for enabled monitors still waiting out their interval.
+            let previous_skips = std::mem::take(&mut skipped_at);
+            for mut monitor in monitors.into_iter().filter(|monitor| monitor.enabled) {
+                let id = monitor.provider_id;
                 let interval = setting_u64(&settings, "provider_monitor_interval_seconds")
                     .map_or(monitor.interval_seconds, |value| value as i64);
-                monitor.enabled && is_due(monitor, interval)
-            }) {
-                monitor.interval_seconds =
-                    setting_u64(&settings, "provider_monitor_interval_seconds")
-                        .map_or(monitor.interval_seconds, |value| value as i64);
+                let skipped = previous_skips.get(&id).copied();
+                if !is_due(monitor.last_checked_at.as_deref(), skipped, interval) {
+                    if let Some(at) = skipped {
+                        skipped_at.insert(id, at);
+                    }
+                    continue;
+                }
                 monitor.timeout_seconds =
                     setting_u64(&settings, "provider_monitor_timeout_seconds")
                         .map_or(monitor.timeout_seconds, |value| value as i64);
@@ -259,10 +290,15 @@ pub fn spawn(state: AppState) {
                         continue;
                     }
                 };
-                checked = true;
-                let timeout = monitor.timeout_seconds;
-                match check_provider(&state, provider, monitor, timeout, &exempt_codes).await {
-                    Ok(status_changed) => changed |= status_changed,
+                match run_check(&state, provider, monitor, &exempt_codes).await {
+                    Ok(Some(status_changed)) => {
+                        checked = true;
+                        changed |= status_changed;
+                    }
+                    Ok(None) => {
+                        // Throttle proxy-only attempts without writing a fictitious check.
+                        skipped_at.insert(id, Instant::now());
+                    }
                     Err(message) => eprintln!("provider monitor check failed: {message}"),
                 }
             }
@@ -283,7 +319,15 @@ pub fn spawn(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::http_status_succeeded;
+    use super::{Duration, Instant, http_status_succeeded, is_due};
+
+    #[test]
+    fn proxy_only_attempts_respect_the_current_monitor_interval() {
+        let skipped = Instant::now() - Duration::from_secs(10);
+        assert!(is_due(None, None, 60));
+        assert!(!is_due(None, Some(skipped), 60));
+        assert!(is_due(None, Some(skipped), 5));
+    }
 
     #[test]
     fn only_non_error_or_exempt_http_statuses_keep_provider_online() {

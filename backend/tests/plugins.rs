@@ -1852,7 +1852,8 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
     let selection = state
         .proxies
         .select(&store, &state.keys, Some(pool.id), true, 5, state.http())
-        .await;
+        .await
+        .unwrap();
     assert_eq!(selection.entry_id, Some(entry.id));
     let request = sepia_gateway::protocol::ChatRequest::default();
     for (sends, synthetic_status, trap, wire_status, expected, cooldown) in [
@@ -2020,7 +2021,8 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
             5,
             state.http(),
         )
-        .await;
+        .await
+        .unwrap();
     assert_eq!(dead_selection.entry_id, Some(dead.id));
     let mut record = store.plugin("probe").await.unwrap().unwrap();
     record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), 2, 200, false);

@@ -12,6 +12,9 @@
 //! official GitHub release (SHA256-verified via the asset `digest` field) the
 //! first time tunnel nodes exist and the pool switch is on.
 
+mod preflight;
+use preflight::{BinaryId, Checker, Group, Preflight, fingerprint};
+
 use crate::Store;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -19,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::time::Instant;
 
 const RELEASE_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
@@ -34,6 +38,58 @@ pub struct TunnelStatus {
     pub error: String,
     pub entries: i64,
     pub ready: i64,
+}
+
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    next_at: Option<Instant>,
+}
+
+impl Retry {
+    fn fail(&mut self, now: Instant) {
+        let delay = (30_u64 << self.failures.min(6)).min(1800);
+        self.failures = self.failures.saturating_add(1);
+        self.next_at = Some(now + Duration::from_secs(delay));
+    }
+
+    fn cooling(&self, now: Instant) -> bool {
+        self.next_at.is_some_and(|deadline| now < deadline)
+    }
+}
+
+enum BinaryResolution {
+    Ready(PathBuf),
+    Cooling,
+    Busy,
+}
+
+#[derive(Default)]
+struct DownloadRetry {
+    target: PathBuf,
+    retry: Retry,
+    last_kind: String,
+}
+
+// Dropping the download future must release ownership even during cancellation.
+struct DownloadAttempt<'a> {
+    inner: &'a Mutex<SupervisorState>,
+    failure: Option<String>,
+}
+
+impl Drop for DownloadAttempt<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.downloading = false;
+        if let Some(kind) = self.failure.take() {
+            if !inner.shutting_down {
+                inner.download.retry.fail(Instant::now());
+                inner.download.last_kind = kind;
+            }
+        } else {
+            inner.download = DownloadRetry::default();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -58,15 +114,13 @@ struct SupervisorState {
     /// plaintext credentials must not survive the handoff.
     config_path: Option<PathBuf>,
     /// Spec fingerprint the running child was started with.
-    running_fingerprint: String,
+    running_fingerprint: Group,
     /// Inlets confirmed listening (TCP connect probe).
     ready: crate::proxy::ReadyInlets,
-    /// Binary path whose `sing-box version` output is cached in `status.version`.
-    version_path: String,
-    /// Binary path the running child was actually spawned with. A changed
-    /// `sing_box_path` setting must restart the child, not just relabel status.
-    running_binary: String,
+    /// Includes file metadata so replacement at the same path forces a check.
+    running_binary: Option<BinaryId>,
     downloading: bool,
+    download: DownloadRetry,
     /// Terminal flag set by `shutdown()`: once true no reconcile may ever
     /// spawn again (self-update exec/exit does not run destructors, so a
     /// post-shutdown respawn would orphan sing-box holding the inlet ports).
@@ -86,7 +140,10 @@ pub struct TunnelSupervisor {
     inner: Arc<Mutex<SupervisorState>>,
     /// Serializes reconcile against handoff pause so an in-flight reconcile
     /// finishes (or observes the pause latch) before the child is killed.
-    reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    reconcile_lock: Arc<tokio::sync::Mutex<Preflight>>,
+    /// A timed-out or cancelled check can outlive its reconcile. Its worker
+    /// holds this lock until the checker is reaped and its files are gone.
+    check_cleanup: Arc<tokio::sync::Mutex<()>>,
     /// Wakes the sweep's sleep when a paused handoff fails and probing should
     /// resume immediately instead of waiting for the next reconcile interval.
     wake: Arc<tokio::sync::Notify>,
@@ -98,7 +155,8 @@ impl Default for TunnelSupervisor {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(SupervisorState::default())),
-            reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reconcile_lock: Arc::default(),
+            check_cleanup: Arc::default(),
             wake: Arc::new(tokio::sync::Notify::new()),
             release_api: RELEASE_API.into(),
             release_timeout: Duration::from_secs(10),
@@ -140,7 +198,7 @@ impl TunnelSupervisor {
         proxies: &crate::proxy::ProxyRuntime,
         data_directory: &Path,
     ) {
-        let _reconcile = self.reconcile_lock.lock().await;
+        let mut checks = self.reconcile_lock.lock().await;
         let Some(_activity) = store.maintenance().try_activity() else {
             return;
         };
@@ -164,6 +222,13 @@ impl TunnelSupervisor {
                 return;
             }
         }
+        self.reap_exit(&mut checks, proxies, data_directory).await;
+        {
+            // Only promote a probed group that survived to this reconcile.
+            // A short-lived replacement must not erase its predecessor.
+            let inner = self.inner.lock().unwrap();
+            checks.launched(&inner.running_fingerprint, &inner.ready);
+        }
         let snapshot = match store.settings().await {
             Ok(settings) => settings,
             Err(message) => {
@@ -182,7 +247,12 @@ impl TunnelSupervisor {
             .unwrap_or(false);
         // An explicit shutdown must not depend on reading entries or pools.
         if !enabled {
-            self.inner.lock().unwrap().status.entries = 0;
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.status.entries = 0;
+                inner.download = DownloadRetry::default();
+            }
+            *checks = Preflight::default();
             self.enter_idle(proxies, data_directory).await;
             return;
         }
@@ -227,6 +297,7 @@ impl TunnelSupervisor {
             inner.status.entries = desired.len() as i64;
         }
         if desired.is_empty() {
+            *checks = Preflight::default();
             self.enter_idle(proxies, data_directory).await;
             return;
         }
@@ -234,14 +305,12 @@ impl TunnelSupervisor {
         // each inlet bound to its own outbound by an explicit route rule.
         let mut nodes: Vec<(i64, Value, i64)> = Vec::new();
         for entry in &desired {
-            let Some(spec) = (match entry.tunnel_spec(keys) {
-                Ok(spec) => spec,
-                Err(message) => {
-                    eprintln!("tunnel entry {} spec unreadable: {message}", entry.id);
-                    None
+            let spec = match entry.tunnel_spec(keys) {
+                Ok(Some(spec)) if spec.is_object() => spec,
+                _ => {
+                    eprintln!("tunnel entry {} spec unreadable", entry.id);
+                    continue;
                 }
-            }) else {
-                continue;
             };
             let port = match entry.local_port {
                 Some(port) => port,
@@ -256,18 +325,33 @@ impl TunnelSupervisor {
             nodes.push((entry.id, spec, port));
         }
         if nodes.is_empty() {
-            self.enter_idle(proxies, data_directory).await;
+            *checks = Preflight::default();
+            self.clear_inlets(proxies, data_directory).await;
+            self.set_status("error", "no readable tunnel nodes");
             return;
         }
-        let mut config = build_config(&nodes);
-        let mut ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-        let mut fingerprint = {
-            use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(config.to_string().as_bytes()))
-        };
+        // Never retain an old service containing disabled, removed or changed
+        // nodes during a potentially multi-tick check of the new snapshot.
+        let running = self.inner.lock().unwrap().running_fingerprint.clone();
+        if running.is_empty() {
+            proxies.set_ready(HashSet::new());
+        } else {
+            let wanted: HashSet<_> = fingerprint(&nodes).into_iter().collect();
+            if !running.iter().all(|key| wanted.contains(key)) {
+                self.clear_inlets(proxies, data_directory).await;
+            }
+        }
         // Resolve the binary (download on first use when no path is configured).
         let binary = match self.resolve_binary(&configured_path, data_directory).await {
-            Ok(binary) => binary,
+            Ok(BinaryResolution::Ready(binary)) => binary,
+            Ok(BinaryResolution::Busy) => return,
+            Ok(BinaryResolution::Cooling) => {
+                // A cancelled first attempt may not have cleared a previous child.
+                if self.inner.lock().unwrap().child.is_some() {
+                    self.clear_inlets(proxies, data_directory).await;
+                }
+                return;
+            }
             Err(message) => {
                 // The old child runs a spec/binary that no longer resolves:
                 // stop it instead of letting it serve (and keep decrypted
@@ -277,38 +361,74 @@ impl TunnelSupervisor {
                 return;
             }
         };
-        let cached_version = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.status.binary_path = binary.display().to_string();
-            if inner.version_path == inner.status.binary_path {
-                Some(inner.status.version.clone())
-            } else {
-                None
+        let Ok(identity) = BinaryId::read(&binary) else {
+            self.handle_read_error(proxies, data_directory, "sing-box metadata unavailable")
+                .await;
+            return;
+        };
+        self.inner.lock().unwrap().status.binary_path = binary.display().to_string();
+        if checks.use_binary(&identity) {
+            let version = binary_version(&binary).await;
+            self.inner.lock().unwrap().status.version = version;
+        }
+
+        let directory = sing_box_directory(data_directory);
+        if self.interrupted() {
+            proxies.set_ready(HashSet::new());
+            return;
+        }
+        let mut checker = Checker::new(&binary, &directory, self.check_cleanup.clone());
+        let result = checks.screen(&mut nodes, &mut checker).await;
+        if self.interrupted() {
+            proxies.set_ready(HashSet::new());
+            return;
+        }
+        self.reap_exit(&mut checks, proxies, data_directory).await;
+        // Do this before deferring a restart for budget or launch backoff.
+        if !checks.permits(&self.inner.lock().unwrap().running_fingerprint) {
+            self.clear_inlets(proxies, data_directory).await;
+        }
+        let mut group = match result {
+            Ok(group) => group,
+            Err(reason) => {
+                let count = checks.isolated();
+                if count == 0 {
+                    self.set_status("error", reason);
+                } else {
+                    self.set_status("error", &format!("{reason} ({count} isolated)"));
+                }
+                return;
             }
         };
-        if cached_version.is_none() {
-            let version = binary_version(&binary).await;
-            let mut inner = self.inner.lock().unwrap();
-            inner.status.version = version;
-            inner.version_path = inner.status.binary_path.clone();
-        }
         let needs_restart = {
             let inner = self.inner.lock().unwrap();
             inner.child.is_none()
-                || inner.running_fingerprint != fingerprint
-                || inner.running_binary != binary.display().to_string()
+                || inner.running_fingerprint != group
+                || inner.running_binary.as_ref() != Some(&identity)
         };
         if needs_restart {
-            self.stop_child().await;
-            // The old inlets are dead the moment the child is killed: clear the
-            // runtime's ready set NOW so every failure path below falls back to
-            // direct instead of selecting dead ports until the next probe.
+            if checks.launch_cooling(&group) {
+                self.set_status("error", preflight::START_FAILED);
+                return;
+            }
+            // Leave enough budget to validate a port change before stopping.
+            if !checker.has_budget() {
+                self.set_status("error", preflight::PENDING);
+                return;
+            }
+            if self.interrupted() || BinaryId::read(&binary).ok().as_ref() != Some(&identity) {
+                return;
+            }
             proxies.set_ready(HashSet::new());
+            self.stop_child().await;
             // The kill may have timed out: the old process can still hold the
             // inlet ports. Never write/spawn a replacement over it — retry next
             // tick once the exit is confirmed.
             if self.inner.lock().unwrap().stopping.is_some() {
                 self.set_status("error", "sing-box is still stopping; will retry");
+                return;
+            }
+            if self.interrupted() {
                 return;
             }
             let mut reservations = Vec::with_capacity(nodes.len());
@@ -319,17 +439,29 @@ impl TunnelSupervisor {
                         reservations.push(listener);
                     }
                     Err(message) => {
+                        // Earlier reservations may have changed persisted ports.
+                        checks.launch_failed(&fingerprint(&nodes));
                         self.set_status("error", &message);
                         return;
                     }
                 }
             }
-            config = build_config(&nodes);
-            ports = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-            fingerprint = {
-                use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(config.to_string().as_bytes()))
-            };
+            let reserved = fingerprint(&nodes);
+            if reserved != group {
+                group = reserved;
+                if let Err(reason) = checks
+                    .verify_final(&nodes, group.clone(), &mut checker)
+                    .await
+                {
+                    checks.launch_failed(&group);
+                    self.set_status("error", reason);
+                    return;
+                }
+            }
+            if self.interrupted() {
+                return;
+            }
+            let config = build_config(&nodes);
             let config_path = sing_box_directory(data_directory).join("config.json");
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
@@ -343,6 +475,7 @@ impl TunnelSupervisor {
                 // The temp guard owns cleanup. No rename took place, so keep
                 // any previously published file and its shutdown tracking.
                 self.inner.lock().unwrap().config_path = previous_config;
+                checks.launch_failed(&group);
                 self.set_status("error", &message);
                 return;
             }
@@ -350,9 +483,14 @@ impl TunnelSupervisor {
             // shutdown or handoff pause racing this reconcile (during
             // write_config/resolve) must prevent the child install, not
             // merely abort the sweep.
+            let unchanged = BinaryId::read(&binary).ok().as_ref() == Some(&identity);
             let spawned = {
                 let mut inner = self.inner.lock().unwrap();
-                if inner.shutting_down || inner.handoff_paused || inner.stopping.is_some() {
+                if !unchanged
+                    || inner.shutting_down
+                    || inner.handoff_paused
+                    || inner.stopping.is_some()
+                {
                     // Lost the race: never install a child after shutdown or
                     // over a still-stopping process. The guard drops at the end
                     // of this block, before any await below.
@@ -362,8 +500,8 @@ impl TunnelSupervisor {
                     match spawn(&binary, &config_path) {
                         Ok(child) => {
                             inner.child = Some(child);
-                            inner.running_fingerprint = fingerprint;
-                            inner.running_binary = binary.display().to_string();
+                            inner.running_fingerprint = group.clone();
+                            inner.running_binary = Some(identity);
                             inner.ready.clear();
                             Some(Ok(()))
                         }
@@ -378,6 +516,7 @@ impl TunnelSupervisor {
                     return;
                 }
                 Some(Err(message)) => {
+                    checks.launch_failed(&group);
                     self.set_status("error", &message);
                     remove_config(&config_path).await;
                     self.inner.lock().unwrap().config_path = None;
@@ -390,15 +529,12 @@ impl TunnelSupervisor {
                 }
             }
         }
-        // Detect a dead child and respawn on the next tick.
-        if !self.child_is_running() {
-            self.clear_inlets(proxies, data_directory).await;
-            self.set_status("error", "sing-box exited; will respawn");
+        if self.reap_exit(&mut checks, proxies, data_directory).await || self.interrupted() {
+            proxies.set_ready(HashSet::new());
             return;
         }
-        // Probe each inlet; publish the live set to the proxy runtime.
         let mut ready = HashSet::new();
-        for (entry_id, port) in &ports {
+        for (entry_id, _, port) in &nodes {
             if probe_port(*port).await {
                 ready.insert((*entry_id, *port));
             }
@@ -410,12 +546,52 @@ impl TunnelSupervisor {
             remove_config(&sing_box_directory(data_directory).join("config.json")).await;
             self.inner.lock().unwrap().config_path = None;
         }
+        if self.reap_exit(&mut checks, proxies, data_directory).await {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.shutting_down
+            || inner.handoff_paused
+            || inner.stopping.is_some()
+            || inner.child.is_none()
+        {
+            proxies.set_ready(HashSet::new());
+            return;
+        }
         proxies.set_ready(ready.clone());
+        inner.ready = ready;
+        inner.status.state = "running".into();
+        inner.status.error = match checks.isolated() {
+            0 if checks.recovering => preflight::START_FAILED.into(),
+            0 => String::new(),
+            count => format!("{count} sing-box nodes isolated (configuration rejected)"),
+        };
+    }
+
+    fn interrupted(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.shutting_down || inner.handoff_paused || inner.stopping.is_some()
+    }
+
+    async fn reap_exit(
+        &self,
+        checks: &mut Preflight,
+        proxies: &crate::proxy::ProxyRuntime,
+        data_directory: &Path,
+    ) -> bool {
         {
             let mut inner = self.inner.lock().unwrap();
-            inner.ready = ready;
+            let Some(child) = inner.child.as_mut() else {
+                return false;
+            };
+            if matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+            checks.launch_failed(&inner.running_fingerprint);
         }
-        self.set_status("running", "");
+        self.clear_inlets(proxies, data_directory).await;
+        self.set_status("error", "sing-box exited; retry scheduled");
+        true
     }
 
     fn child_is_running(&self) -> bool {
@@ -470,6 +646,7 @@ impl TunnelSupervisor {
         // already stops any new one from starting; then stop the child and
         // remove the plaintext config before exec/exit can strand it.
         let _reconcile = self.reconcile_lock.lock().await;
+        let _cleanup = self.check_cleanup.lock().await;
         self.stop_child().await;
         for _ in 0..3 {
             if self.inner.lock().unwrap().stopping.is_none() {
@@ -530,6 +707,10 @@ impl TunnelSupervisor {
                 }
             }
         }
+        // Also drain manual reconciles and checks still cleaning up after a
+        // timeout or cancellation. Take the locks in reconcile order.
+        let _reconcile = self.reconcile_lock.lock().await;
+        let _cleanup = self.check_cleanup.lock().await;
         // The sweep is gone (or never existed): remove any plaintext config
         // it wrote but never consumed — the cooperative stop can land between
         // write_config and spawn, and shutdown must honor the same
@@ -565,6 +746,7 @@ impl TunnelSupervisor {
         let child = {
             let mut inner = self.inner.lock().unwrap();
             inner.running_fingerprint.clear();
+            inner.running_binary = None;
             inner.ready.clear();
             inner.child.take().or_else(|| inner.stopping.take())
         };
@@ -585,26 +767,49 @@ impl TunnelSupervisor {
         &self,
         configured_path: &str,
         data_directory: &Path,
-    ) -> Result<PathBuf, String> {
-        if !configured_path.is_empty() {
-            let path = PathBuf::from(configured_path);
-            if path.is_file() {
-                return Ok(path);
-            }
-            return Err(format!("sing_box_path does not exist: {configured_path}"));
-        }
-        let path = default_binary_path(data_directory);
-        if path.is_file() {
-            return Ok(path);
-        }
-        // Serialize downloads: only one reconcile may fetch at a time.
+    ) -> Result<BinaryResolution, String> {
+        let manual = !configured_path.is_empty();
+        let path = if manual {
+            PathBuf::from(configured_path)
+        } else {
+            default_binary_path(data_directory)
+        };
+        let installed = path.is_file();
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.downloading {
-                return Err("sing-box download already in progress".into());
+            if inner.downloading || inner.shutting_down || inner.handoff_paused {
+                return Ok(BinaryResolution::Busy);
+            }
+            if manual || installed {
+                inner.download = DownloadRetry::default();
+                if installed {
+                    return Ok(BinaryResolution::Ready(path));
+                }
+                return Err(format!("sing_box_path does not exist: {configured_path}"));
+            }
+            if inner.download.target != path {
+                inner.download = DownloadRetry {
+                    target: path.clone(),
+                    ..Default::default()
+                };
+            }
+            let now = Instant::now();
+            if inner.download.retry.cooling(now) {
+                let remaining = inner.download.retry.next_at.unwrap() - now;
+                inner.status.state = "error".into();
+                inner.status.error = format!(
+                    "{}; retry in {}s",
+                    inner.download.last_kind,
+                    remaining.as_millis().div_ceil(1000).max(1)
+                );
+                return Ok(BinaryResolution::Cooling);
             }
             inner.downloading = true;
         }
+        let mut attempt = DownloadAttempt {
+            inner: &self.inner,
+            failure: Some("sing-box download cancelled".into()),
+        };
         self.set_status("downloading", "");
         let result = download_binary(
             data_directory,
@@ -613,8 +818,17 @@ impl TunnelSupervisor {
             self.release_timeout,
         )
         .await;
-        self.inner.lock().unwrap().downloading = false;
-        result.map(|_| path)
+        attempt.failure = result.as_ref().err().map(|message| {
+            // Retain only the status or timeout classification, never a URL.
+            if message.starts_with("sing-box release HTTP ")
+                || message == "sing-box release metadata timed out"
+            {
+                message.clone()
+            } else {
+                "sing-box download failed".into()
+            }
+        });
+        result.map(|_| BinaryResolution::Ready(path))
     }
 }
 
@@ -778,7 +992,7 @@ fn spawn(binary: &Path, config_path: &Path) -> Result<Child, String> {
 /// blocking the reconcile.
 async fn binary_version(binary: &Path) -> String {
     let mut command = Command::new(binary);
-    command.arg("version");
+    command.arg("version").kill_on_drop(true);
     #[cfg(windows)]
     {
         // CREATE_NO_WINDOW: never flash a console window on Windows.
@@ -896,6 +1110,7 @@ async fn download_binary(
         .await
         .map_err(|e| format!("sing-box directory: {e}"))?;
     let temporary = directory.join(format!(".download-{}", uuid::Uuid::new_v4()));
+    let _archive_cleanup = RemoveOnDrop(temporary.clone());
     let result = async {
         let digest =
             crate::self_update::download_archive_for_tunnel(&client, url, &temporary).await?;
@@ -911,8 +1126,13 @@ async fn download_binary(
         let staged = directory.join(format!(".staged-{}", uuid::Uuid::new_v4()));
         let prefix = format!("sing-box-{version}-{}", platform_suffix());
         let staged_for_extract = staged.clone();
-        let extracted = tokio::task::spawn_blocking(move || {
-            extract_binary(&archive, &staged_for_extract, &prefix, zip)
+        let (extracted, _staged_cleanup) = tokio::task::spawn_blocking(move || {
+            let _archive = _archive_cleanup;
+            let cleanup = RemoveOnDrop(staged_for_extract.clone());
+            (
+                extract_binary(&archive, &staged_for_extract, &prefix, zip),
+                cleanup,
+            )
         })
         .await
         .map_err(|e| format!("sing-box extraction: {e}"))?;
@@ -1062,6 +1282,81 @@ pub fn spawn_sweep(
 mod tests {
     use super::*;
 
+    #[test]
+    fn download_backoff_is_capped() {
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        for delay in [30, 60, 120, 240, 480, 960, 1800, 1800] {
+            retry.fail(now);
+            assert_eq!(retry.next_at, Some(now + Duration::from_secs(delay)));
+            for elapsed in [0, 5, 10, delay - 1] {
+                assert!(retry.cooling(now + Duration::from_secs(elapsed)));
+            }
+            assert!(!retry.cooling(now + Duration::from_secs(delay)));
+        }
+        retry.failures = u32::MAX;
+        retry.fail(now);
+        assert_eq!(retry.next_at, Some(now + Duration::from_secs(1800)));
+    }
+
+    #[tokio::test]
+    async fn only_one_attempt_can_own_download() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let supervisor = TunnelSupervisor {
+            release_api: format!("http://{}/latest", listener.local_addr().unwrap()).into(),
+            release_timeout: Duration::from_millis(500),
+            ..shared()
+        };
+        let resolve = || supervisor.resolve_binary("", directory.path());
+        {
+            let attempt = resolve();
+            tokio::pin!(attempt);
+            let _held = tokio::select! {
+                result = listener.accept() => result.unwrap(),
+                _ = &mut attempt => panic!("download ended before headers"),
+            };
+            assert!(matches!(resolve().await, Ok(BinaryResolution::Busy)));
+            assert!(supervisor.inner.lock().unwrap().downloading);
+        }
+        assert!(!supervisor.inner.lock().unwrap().downloading);
+        supervisor.resume_after_handoff(None).await;
+        assert!(matches!(resolve().await, Ok(BinaryResolution::Cooling)));
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 1);
+
+        let other = tempfile::tempdir().unwrap();
+        let hold_headers = async {
+            let _held = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(supervisor.resolve_binary("", other.path()), hold_headers)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 1);
+        let path = default_binary_path(other.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, []).unwrap();
+        assert!(
+            matches!(supervisor.resolve_binary("", other.path()).await, Ok(BinaryResolution::Ready(found)) if found == path)
+        );
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 0);
+        std::fs::remove_file(&path).unwrap();
+        let manual = supervisor
+            .resolve_binary(path.to_str().unwrap(), other.path())
+            .await;
+        assert!(manual.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn stalled_release_body_allows_drain_handoff_and_retry() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1131,6 +1426,14 @@ mod tests {
             .await
             .unwrap();
         supervisor.resume_after_handoff(None).await;
+        reconcile().await;
+        assert!(supervisor.status().error.contains("retry"));
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        supervisor.inner.lock().unwrap().download.retry.next_at = Some(Instant::now());
         let retry = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
@@ -1140,10 +1443,24 @@ mod tests {
                 .await
                 .unwrap();
         };
-        timeout(limit, async { tokio::join!(reconcile(), retry) })
+        timeout(limit, async {
+            tokio::join!(reconcile(), reconcile(), retry)
+        })
+        .await
+        .unwrap();
+        assert!(supervisor.status().error.contains("HTTP 503"));
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 2);
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        store
+            .set_setting("proxy_pool_enabled", &json!(false))
             .await
             .unwrap();
-        assert!(supervisor.status().error.contains("HTTP 503"));
+        reconcile().await;
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 0);
     }
 
     #[tokio::test]
@@ -1183,9 +1500,9 @@ mod tests {
             let default = proxies
                 .select_default(&store, &keys, true, 5, true, direct.clone())
                 .await;
-            (bound.entry_id, default.entry_id)
+            (bound.map(|selection| selection.entry_id), default.entry_id)
         };
-        assert_eq!(selections().await, (Some(entry.id), Some(entry.id)));
+        assert_eq!(selections().await, (Ok(Some(entry.id)), Some(entry.id)));
 
         // SQLite reuses the deleted row's id before the next probe.
         store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
@@ -1199,12 +1516,15 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        assert_eq!(selections().await, (None, None));
+        assert_eq!(
+            selections().await,
+            (Err(crate::proxy::ProxySelectError::TunnelUnavailable), None)
+        );
 
         proxies.set_ready(HashSet::from([(replacement.id, 19001)]));
         assert_eq!(
             selections().await,
-            (Some(replacement.id), Some(replacement.id))
+            (Ok(Some(replacement.id)), Some(replacement.id))
         );
     }
 
@@ -1274,7 +1594,7 @@ mod tests {
         {
             let inner = supervisor.inner.lock().unwrap();
             assert!(
-                inner.running_binary.is_empty(),
+                inner.running_binary.is_none(),
                 "spawned after a failed write"
             );
             assert!(inner.child.is_none());
@@ -1576,7 +1896,8 @@ mod tests {
                     10,
                     reqwest::Client::new(),
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(
                 selection.entry_id.is_some(),
                 "selection fell back to direct"
@@ -1652,7 +1973,7 @@ mod tests {
             })),
         };
         store
-            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .add_tunnel_entry(pool.id, None, &node, &keys)
             .await
             .unwrap();
         let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);
@@ -1727,7 +2048,7 @@ mod tests {
             })),
         };
         store
-            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .add_tunnel_entry(pool.id, None, &node, &keys)
             .await
             .unwrap();
         let supervisor = shared();
@@ -1826,7 +2147,7 @@ mod tests {
             ),
         };
         store
-            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .add_tunnel_entry(pool.id, None, &node, &keys)
             .await
             .unwrap();
         let supervisor = shared();
@@ -1889,7 +2210,7 @@ mod tests {
             ),
         };
         store
-            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .add_tunnel_entry(pool.id, None, &node, &keys)
             .await
             .unwrap();
         let supervisor = shared();
@@ -1954,7 +2275,7 @@ mod tests {
             ),
         };
         store
-            .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+            .add_tunnel_entry(pool.id, None, &node, &keys)
             .await
             .unwrap();
         let supervisor = shared();
@@ -2185,6 +2506,232 @@ mod tests {
         (entry, pid)
     }
 
+    #[cfg(unix)]
+    async fn checker_fixture(store: &Store, root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("test sing-box");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+base="$(dirname "$0")"
+case "$1" in
+    version) exit 0 ;;
+    check)
+        [ "$2" = "--help" ] && exit 0
+        [ "$2" = "-c" ] && [ -f "$3" ] || exit 2
+        echo "$$" > "$base/check-pid"
+        printf x >> "$base/checks"
+        [ -f "$base/stall" ] && exec sleep 60
+        [ -f "$base/accept" ] && exit 0
+        if grep -q '"type": "reject"' "$3"; then exit 1; fi
+        exit 0 ;;
+    run)
+        printf x >> "$base/runs"
+        if grep -q '"type": "reject"' "$3"; then exit 1; fi
+        exec sleep 60 ;;
+esac
+exit 2
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        store
+            .set_setting("sing_box_path", &json!(path))
+            .await
+            .unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn assert_no_checks(root: &Path) {
+        assert!(
+            !std::fs::read_dir(sing_box_directory(root))
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".check-"))
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_checker_reaped(root: &Path) {
+        assert_no_checks(root);
+        let pid = std::fs::read_to_string(root.join("check-pid")).unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "check", pid.trim()])
+            .status()
+            .unwrap();
+        assert!(!status.success(), "checker still alive after handoff");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_addition_keeps_pid_and_failed_replacement_restores_healthy_inlet() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = Store::connect(&root.join("tunnel.db")).await.unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let binary = checker_fixture(&store, root).await;
+        let (entry, pid) = start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        // The sleeper supplies the PID and this listener supplies its inlet.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = i64::from(listener.local_addr().unwrap().port());
+        sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
+            .bind(port)
+            .bind(entry.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            inner.running_binary = Some(BinaryId::read(&binary).unwrap());
+            inner.running_fingerprint = fingerprint(&[(entry.id, json!({"type":"direct"}), port)]);
+        }
+        let bad = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "b.example".into(),
+            port: 8389,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({"type":"reject"})),
+        };
+        store
+            .add_tunnel_entry(entry.pool_id, None, &bad, &keys)
+            .await
+            .unwrap();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, root);
+        for _ in 0..2 {
+            reconcile().await;
+            let status = supervisor.status();
+            assert_eq!(status.state, "running");
+            assert_eq!((status.entries, status.ready), (2, 1));
+            assert!(status.error.contains("1 sing-box"));
+            assert_eq!(proxies.tunnel_ready(), HashSet::from([(entry.id, port)]));
+            assert_eq!(
+                supervisor
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .child
+                    .as_ref()
+                    .unwrap()
+                    .id(),
+                Some(pid)
+            );
+            assert_eq!(std::fs::metadata(root.join("checks")).unwrap().len(), 4);
+            assert!(!root.join("runs").exists());
+            assert_no_checks(root);
+        }
+
+        // The same path now accepts both. The old port stays occupied, so
+        // the replacement must check the actual new port before it runs.
+        std::fs::write(root.join("accept"), []).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&binary)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        reconcile().await;
+        assert_eq!(std::fs::metadata(root.join("checks")).unwrap().len(), 6);
+        let new_port = store.proxy_entries(entry.pool_id).await.unwrap()[0]
+            .local_port
+            .unwrap();
+        assert_ne!(new_port, port);
+        // The pair passes check but exits on run. Reconcile must restart
+        // the single good node without waiting out the pair's backoff.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::metadata(root.join("runs")).map_or(0, |file| file.len()) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                reconcile().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(proxies.tunnel_ready().is_empty());
+        let _restored = std::net::TcpListener::bind(("127.0.0.1", new_port as u16)).unwrap();
+        for _ in 0..3 {
+            reconcile().await;
+            assert_eq!(
+                proxies.tunnel_ready(),
+                HashSet::from([(entry.id, new_port)])
+            );
+            assert_eq!(supervisor.status().state, "running");
+            assert_eq!(supervisor.status().error, preflight::START_FAILED);
+            assert_eq!(std::fs::metadata(root.join("runs")).unwrap().len(), 2);
+            assert_eq!(std::fs::metadata(root.join("checks")).unwrap().len(), 7);
+        }
+        assert_eq!(supervisor.inner.lock().unwrap().download.retry.failures, 0);
+        assert_no_checks(root);
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_check_reaps_checker_and_removes_private_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = Store::connect(&root.join("tunnel.db")).await.unwrap();
+        let binary = checker_fixture(&store, root).await;
+        std::fs::write(root.join("stall"), []).unwrap();
+        let dir = sing_box_directory(root);
+        let supervisor = shared();
+        let mut checker = Checker::new(&binary, &dir, supervisor.check_cleanup.clone());
+        let mut checks = Preflight::default();
+        let mut nodes = vec![(1, json!({"type":"direct"}), 19000)];
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::select! {
+                _ = checks.screen(&mut nodes, &mut checker) => panic!("expected a blocked check"),
+                _ = async {
+                    while !root.join("checks").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            supervisor.pause_for_handoff().await;
+            assert_checker_reaped(root);
+        })
+        .await
+        .unwrap();
+        assert_no_checks(root);
+        assert_eq!(checks.isolated(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_during_check_cannot_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = Store::connect(&root.join("tunnel.db")).await.unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        checker_fixture(&store, root).await;
+        start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        std::fs::write(root.join("stall"), []).unwrap();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, root);
+        let pause = async {
+            while !root.join("checks").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            supervisor.pause_for_handoff().await;
+            assert_checker_reaped(root);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(reconcile(), pause);
+        })
+        .await
+        .unwrap();
+        assert!(proxies.tunnel_ready().is_empty());
+        assert!(supervisor.inner.lock().unwrap().child.is_none());
+        assert!(!root.join("runs").exists());
+        assert_no_checks(root);
+        let checks = supervisor.reconcile_lock.lock().await;
+        assert_eq!(checks.isolated(), 0);
+    }
+
     async fn check_snapshot_change(change: &str, expected_error: Option<&str>) {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&directory.path().join("tunnel.db"))
@@ -2237,9 +2784,14 @@ mod tests {
         let ready = proxies.tunnel_ready();
         let config = sing_box_directory(directory.path()).join("config.json");
         write_config(&config, &json!({})).await.unwrap();
+        let original = fingerprint(&[(
+            entry.id,
+            json!({"type":"direct"}),
+            entry.local_port.unwrap(),
+        )]);
         {
             let mut inner = supervisor.inner.lock().unwrap();
-            inner.running_fingerprint = "original".into();
+            inner.running_fingerprint = original.clone();
             inner.config_path = Some(config.clone());
         }
         let select = || async {
@@ -2250,9 +2802,9 @@ mod tests {
             let default = proxies
                 .select_default(&store, &keys, true, 10, false, direct)
                 .await;
-            (bound.entry_id, default.entry_id)
+            (bound.map(|selection| selection.entry_id), default.entry_id)
         };
-        assert_eq!(select().await, (Some(entry.id), Some(entry.id)));
+        assert_eq!(select().await, (Ok(Some(entry.id)), Some(entry.id)));
         sqlx::query(&format!("ALTER TABLE {table} RENAME TO unavailable"))
             .execute(&store.pool)
             .await
@@ -2267,7 +2819,7 @@ mod tests {
         {
             let mut inner = supervisor.inner.lock().unwrap();
             assert_eq!(inner.ready, ready);
-            assert_eq!(inner.running_fingerprint, "original");
+            assert_eq!(inner.running_fingerprint, original);
             assert_eq!(inner.config_path.as_ref(), Some(&config));
             assert!(config.exists());
             let child = inner.child.as_mut().unwrap();
@@ -2288,7 +2840,10 @@ mod tests {
             .await
             .unwrap();
         // No successful reconcile between restoring the table and selecting.
-        assert_eq!(select().await, (None, None));
+        assert_eq!(
+            select().await,
+            (Err(crate::proxy::ProxySelectError::TunnelUnavailable), None)
+        );
         assert_eq!(supervisor.status().state, "error");
         assert_eq!(supervisor.status().error, status.error);
         assert!(proxies.tunnel_ready().is_empty());

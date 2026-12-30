@@ -2095,7 +2095,7 @@ async fn preview_provider_models(
         rewrite,
     };
     let snapshot = state.snapshots.get();
-    let selection = state
+    let selection = match state
         .proxies
         .select(
             &state.store,
@@ -2105,7 +2105,11 @@ async fn preview_provider_models(
             snapshot.connect_timeout_seconds,
             state.http(),
         )
-        .await;
+        .await
+    {
+        Ok(selection) => selection,
+        Err(cause) => return error(StatusCode::SERVICE_UNAVAILABLE, cause.to_string()),
+    };
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(&state, &provider, secret, &selection).await
     } else {
@@ -2267,7 +2271,7 @@ async fn create_provider(
             }
             seen.push(candidate_secret);
             let snapshot = state.snapshots.get();
-            let selection = state
+            let selection = match state
                 .proxies
                 .select(
                     &state.store,
@@ -2277,7 +2281,11 @@ async fn create_provider(
                     snapshot.connect_timeout_seconds,
                     state.http(),
                 )
-                .await;
+                .await
+            {
+                Ok(selection) => selection,
+                Err(cause) => return error(StatusCode::SERVICE_UNAVAILABLE, cause.to_string()),
+            };
             let (discovery, proxy_health) = if candidate.plugin_id.is_some() {
                 crate::plugin::provider_models(&state, &candidate, candidate_secret, &selection)
                     .await
@@ -3169,7 +3177,8 @@ pub(crate) async fn test_provider_value(
             snapshot.connect_timeout_seconds,
             state.http(),
         )
-        .await;
+        .await
+        .map_err(|cause| (StatusCode::SERVICE_UNAVAILABLE, cause.to_string()))?;
     let (result, proxy_health) = if provider.plugin_id.is_some() {
         crate::plugin::provider_models(state, &provider, &secret, &selection).await
     } else {

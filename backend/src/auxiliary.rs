@@ -1301,12 +1301,7 @@ async fn forward_inner(
                             return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
                         }
                     };
-                    attempts_used += 1;
-                    let attempt_started = Instant::now();
-                    let _inflight = state.routing_stats.inflight_slot(provider.id);
-                    // Outbound proxy selection mirrors inference: a bound, enabled
-                    // pool with a healthy entry routes this attempt through it.
-                    let selection = state
+                    let selection = match state
                         .proxies
                         .select(
                             &state.store,
@@ -1316,7 +1311,22 @@ async fn forward_inner(
                             snapshot.connect_timeout_seconds,
                             state.http(),
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(selection) => selection,
+                        Err(cause) => {
+                            if guard.complete("failed", 0, 0, None).await.is_err() {
+                                return error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "request settlement failed",
+                                );
+                            }
+                            return error(StatusCode::SERVICE_UNAVAILABLE, cause.to_string());
+                        }
+                    };
+                    attempts_used += 1;
+                    let attempt_started = Instant::now();
+                    let _inflight = state.routing_stats.inflight_slot(provider.id);
                     let upstream = build_request(
                         &selection.client,
                         &target,
