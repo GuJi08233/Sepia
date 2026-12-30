@@ -66,6 +66,14 @@ impl RequestGuard {
     }
 
     pub(crate) async fn reject(&self, status: &str) {
+        // A realtime session insert can fail after admission. Settle its
+        // reservation even if the request row has already disappeared.
+        if self.admitted {
+            if let Err(cause) = self.complete(status, 0, 0, None).await {
+                eprintln!("request settlement failed for {}: {cause}", self.request_id);
+            }
+            return;
+        }
         if let Err(cause) = self
             .store
             .finish_request(&self.request_id, status, 0, 0, self.elapsed_ms())

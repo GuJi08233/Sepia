@@ -24,62 +24,77 @@ use std::sync::{Arc, Mutex};
 
 pub const SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 
-/// Reserve an OS-bindable inlet while holding SQLite's writer lock. The
-/// listener stays open through the caller's configuration write, then is
-/// released immediately before sing-box binds it.
-async fn reserve_tunnel_port(
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PORT_READS: std::cell::Cell<usize>;
+}
+
+type Reservation = (i64, i64, std::net::TcpListener);
+
+/// The caller already holds the writer lock. Count every owner, including
+/// disabled entries and nodes outside this restart, before changing any port.
+async fn reserve_ports(
     tx: &mut crate::database::DatabaseTransaction<'_>,
-    entry_id: i64,
-) -> Result<(i64, std::net::TcpListener), String> {
-    let result = sqlx::query("UPDATE proxy_entries SET local_port = local_port WHERE id = ?")
-        .bind(entry_id)
-        .execute(&mut *tx)
+    ids: &[i64],
+) -> Result<Vec<Reservation>, String> {
+    #[cfg(test)]
+    let _ = PORT_READS.try_with(|reads| reads.set(reads.get() + 1));
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, local_port FROM proxy_entries")
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-    if result.rows_affected() == 0 {
-        return Err("proxy entry not found".into());
+    let mut entries: HashMap<_, _> = rows.into_iter().collect();
+    let mut owners = HashMap::<i64, usize>::new();
+    for &port in entries.values().flatten() {
+        *owners.entry(port).or_default() += 1;
     }
-    let current: Option<i64> =
-        sqlx::query_scalar("SELECT local_port FROM proxy_entries WHERE id = ?")
-            .bind(entry_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    let used: std::collections::HashSet<i64> = sqlx::query_scalar(
-        "SELECT local_port FROM proxy_entries WHERE local_port IS NOT NULL AND id != ?",
-    )
-    .bind(entry_id)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .collect();
-    let candidates = current.into_iter().chain(19000..=65535);
-    for port in candidates {
-        if used.contains(&port) {
-            continue;
+
+    let mut reservations = Vec::with_capacity(ids.len());
+    let mut free = 19000..=65535;
+    for &id in ids {
+        let current = entries
+            .remove(&id)
+            .ok_or("proxy entry not found or repeated")?;
+        if let Some(port) = current {
+            *owners.get_mut(&port).unwrap() -= 1;
         }
-        let Ok(listener) =
-            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16))
-        else {
-            continue;
-        };
-        sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
-            .bind(port)
-            .bind(entry_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok((port, listener));
+        // Once a fallback is taken the listener keeps it busy for the
+        // remaining batch. Always try this entry's own port first.
+        let (port, listener) = current
+            .into_iter()
+            .filter(|p| (1..=65535).contains(p))
+            .chain(free.by_ref())
+            .find_map(|port| {
+                if owners.get(&port).copied().unwrap_or(0) != 0 {
+                    return None;
+                }
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port as u16))
+                    .ok()
+                    .map(|listener| (port, listener))
+            })
+            .ok_or("no free tunnel inlet port available (19000-65535)")?;
+        if current != Some(port) {
+            let result = sqlx::query("UPDATE proxy_entries SET local_port = ? WHERE id = ?")
+                .bind(port)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            if result.rows_affected() != 1 {
+                return Err("proxy entry not found".into());
+            }
+        }
+        *owners.entry(port).or_default() += 1;
+        reservations.push((id, port, listener));
     }
-    Err("no free tunnel inlet port available (19000-65535)".into())
+    Ok(reservations)
 }
 
 async fn assign_tunnel_port(
     tx: &mut crate::database::DatabaseTransaction<'_>,
     entry_id: i64,
 ) -> Result<(), String> {
-    reserve_tunnel_port(tx, entry_id).await?;
+    reserve_ports(tx, &[entry_id]).await?;
     Ok(())
 }
 
@@ -615,10 +630,26 @@ impl Store {
         &self,
         entry_id: i64,
     ) -> Result<(i64, std::net::TcpListener), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let reservation = reserve_tunnel_port(&mut tx, entry_id).await?;
+        let mut reservations = self.reserve_tunnel_ports(&[entry_id]).await?;
+        let (_, port, listener) = reservations.pop().unwrap();
+        Ok((port, listener))
+    }
+
+    pub(crate) async fn reserve_tunnel_ports(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<Reservation>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let reservations = reserve_ports(&mut tx, ids).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(reservation)
+        Ok(reservations)
     }
 
     /// Every entry id still stored, for pruning the runtime client cache.
@@ -1759,5 +1790,64 @@ fn proxy_entry_from_row(row: sqlx::any::AnyRow) -> ProxyEntry {
         tunnel_ciphertext: row.get("tunnel_ciphertext"),
         secret_nonce: nonce,
         secret_ciphertext: ciphertext,
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[tokio::test]
+    async fn batch_reserves_once_and_rolls_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&dir.path().join("ports.db")).await.unwrap();
+        let pool = store.create_proxy_pool("test", 3, 60).await.unwrap();
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = i64::from(busy.local_addr().unwrap().port());
+        for id in 1..=35_i64 {
+            let port = match id {
+                1 | 2 => Some(19000_i64),
+                3 => Some(busy_port),
+                _ => None,
+            };
+            sqlx::query("INSERT INTO proxy_entries (id, pool_id, scheme, host, port, local_port) VALUES (?, ?, 'ss', 'localhost', 80, ?)")
+                .bind(id).bind(pool.id).bind(port).execute(&store.pool).await.unwrap();
+        }
+
+        let ids: Vec<i64> = (2..=35).rev().collect();
+        for n in [0, 1, 2, ids.len()] {
+            PORT_READS
+                .scope(std::cell::Cell::new(0), async {
+                    let reservations = store.reserve_tunnel_ports(&ids[..n]).await.unwrap();
+                    assert_eq!(PORT_READS.with(|reads| reads.get()), usize::from(n > 0));
+                    assert_eq!(reservations.len(), n);
+                    for ((id, port, listener), expected) in reservations.iter().zip(&ids) {
+                        assert_eq!(id, expected);
+                        assert_ne!(*port, 19000);
+                        assert_ne!(*port, busy_port);
+                        assert_eq!(*port, i64::from(listener.local_addr().unwrap().port()));
+                        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, *port as u16)).is_err());
+                    }
+                })
+                .await;
+        }
+        assert!(store.reserve_tunnel_ports(&[2, 2]).await.is_err());
+        assert!(store.reserve_tunnel_ports(&[2, 99]).await.is_err());
+
+        sqlx::query("UPDATE proxy_entries SET local_port = NULL WHERE id IN (2, 3)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER fail_port BEFORE UPDATE ON proxy_entries WHEN NEW.id = 3 BEGIN SELECT RAISE(ABORT, 'stop'); END")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.reserve_tunnel_ports(&[2, 3]).await.is_err());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_entries WHERE id IN (2, 3) AND local_port IS NULL",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
     }
 }

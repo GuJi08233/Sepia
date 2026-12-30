@@ -2007,9 +2007,15 @@ async fn run_local_backup(
     );
     let archive = dir.join(format!("{id}.sepia"));
     let source = if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
-        let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
-        let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
-        SnapshotSource::Sqlite(crate::db_settings::sqlite_path(&url)?)
+        // Use SQLite's open file. Reinterpreting a generated URL as input
+        // would turn literal backslashes in a Unix data directory into '/'.
+        let source: String = sqlx::query_scalar(
+            "SELECT file FROM pragma_database_list WHERE name = 'main' AND file <> ''",
+        )
+        .fetch_one(&state.store.pool)
+        .await
+        .map_err(|_| "SQLite source unavailable")?;
+        SnapshotSource::Sqlite(PathBuf::from(source))
     } else {
         SnapshotSource::Store(state.store.clone())
     };

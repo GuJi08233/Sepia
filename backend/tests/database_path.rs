@@ -51,6 +51,53 @@ async fn relative_data_directory_keeps_database_and_master_key_at_requested_loca
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_sqlite_data_directory_is_rejected_before_lock_or_bootstrap() {
+    use sepia_gateway::{KeyStore, db_settings};
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join(std::ffi::OsStr::from_bytes(b"a\xff\\b"));
+    let lossy = root.path().join("a\u{fffd}\\b");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&lossy).unwrap();
+
+    let config = db_settings::sqlite_config("sepia.db").unwrap();
+    assert!(db_settings::resolve_url(&config, &data).is_err());
+    assert!(
+        db_settings::preflight(&config, &data, &KeyStore::testing(), "connect")
+            .await
+            .is_err()
+    );
+
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_sepia-gateway"))
+            .env("SEPIA_DATA_DIR", &data)
+            .env("SEPIA_LISTEN", "127.0.0.1:0")
+            .env("SEPIA_DEV_INSECURE_KEYSTORE", "1")
+            .env_remove("SEPIA_DATABASE_URL")
+            .env_remove("SEPIA_MASTER_KEY")
+            .env_remove("SEPIA_HANDOFF_PARENT_PID")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("gateway did not reject the data directory")
+    .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("SQLite database path is not valid UTF-8"),
+        "{error}"
+    );
+    for path in [&data, &lossy] {
+        assert!(!path.join("sepia.db").exists());
+        assert!(!path.join("sepia.db.sepia.lock").exists());
+    }
+}
+
+#[cfg(unix)]
 fn gateway_with_umask(startup: &std::path::Path, mask: libc::mode_t) -> tokio::process::Command {
     let mut command = gateway_command(startup);
     // SAFETY: only the child changes its mask, using an async-signal-safe syscall.

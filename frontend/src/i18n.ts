@@ -611,6 +611,7 @@ export const translations = {
   clearHistoryDescription: ['Every request record stored in the gateway, with its attempts and captured bodies, will be permanently deleted — not just the {count} newest shown in the console. This cannot be undone.', '网关中存储的全部请求记录及其尝试明细、已捕获正文将被永久删除——不只是控制台显示的最近 {count} 条。此操作无法撤销。', 'ゲートウェイに保存された全リクエスト記録と試行詳細・記録された本文が完全に削除されます。コンソールに表示されている最新 {count} 件だけではありません。この操作は取り消せません。'],
   clearHistoryConfirmAction: ['Clear all records', '清空全部记录', '全記録をクリア'],
   clearHistoryProgress: ['Deleted {count} records…', '已删除 {count} 条记录…', '{count} 件の記録を削除しました…'],
+  clearHistoryStopped: ['The last clear stopped after deleting {count} records.', '上次清理中断，已删除 {count} 条记录。', '前回のクリアは {count} 件の記録を削除した後に停止しました。'],
   clearHistoryFailed: ['The request history could not be cleared.', '请求记录清空失败。', 'リクエスト履歴をクリアできませんでした。'],
   export: ['Export', '导出', 'エクスポート'],
   reset: ['Reset', '重置', 'リセット'],

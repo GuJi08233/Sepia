@@ -727,7 +727,7 @@ impl Store {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
-    /// Deletes the whole request history (attempts and bodies cascade) under
+    /// Deletes finished requests (attempts and bodies cascade) under
     /// the SAME batched write-lock contract as `Store::prune_requests`: a
     /// single `DELETE FROM requests` over multi-GiB captured bodies holds the
     /// write lock past sqlx's 5 s busy_timeout and starves every concurrent
@@ -738,17 +738,27 @@ impl Store {
         &self,
         job: Option<&crate::request_clear::RequestClearJob>,
     ) -> Result<(), String> {
+        let mut before = None;
         loop {
-            let affected =
-                sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .rows_affected();
-            if let Some(job) = job {
-                job.add_deleted(affected);
-            }
-            if affected < 100 {
+            let more = if let Some(job) = job {
+                before = job.delete_batch(self, before).await?;
+                before.is_some()
+            } else {
+                // Materialize the limited batch for MySQL self-deletes.
+                let deleted = sqlx::query(
+                    "DELETE FROM requests WHERE id IN (
+                         SELECT id FROM (
+                             SELECT id FROM requests WHERE status NOT IN ('pending', 'routing') LIMIT 100
+                         ) AS batch
+                     )",
+                )
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .rows_affected();
+                deleted == 100
+            };
+            if !more {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;

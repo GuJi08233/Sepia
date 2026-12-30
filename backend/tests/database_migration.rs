@@ -44,6 +44,107 @@ async fn sqlite_to_postgres_migration_when_test_server_configured() {
     }
 }
 
+#[tokio::test]
+async fn legacy_sources_use_only_the_declared_postgres_defaults() {
+    let Some(base_url) = configured_postgres_server() else {
+        return;
+    };
+    for version in [52, 53, 54] {
+        let isolated = IsolatedPostgres::create(&base_url).await.unwrap();
+        let outcome = tokio::spawn(run_legacy_case(isolated.url(), version)).await;
+        isolated.teardown().await;
+        outcome.unwrap();
+    }
+}
+
+async fn run_legacy_case(url: String, version: i64) {
+    install_drivers();
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("legacy.db");
+    let source = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    let old = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            sepia_gateway::MIGRATIONS
+                .iter()
+                .filter(|m| m.version <= version)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&source).await.unwrap();
+    sqlx::query("INSERT INTO providers (name, protocol, endpoint) VALUES ('legacy', 'openai', '')")
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO requests (id, protocol, model, status, created_at) VALUES ('r', 'openai', 'm', 'pending', '2026-01-01T00:00:00Z')")
+        .execute(&source).await.unwrap();
+    if version >= 53 {
+        sqlx::query("UPDATE providers SET deleting_at = '2026-01-01T00:00:00Z'")
+            .execute(&source)
+            .await
+            .unwrap();
+    }
+    if version >= 54 {
+        sqlx::query("UPDATE requests SET backfill_hold = 1")
+            .execute(&source)
+            .await
+            .unwrap();
+    }
+    source.close().await;
+    let target = Store::connect_url(&url).await.unwrap();
+    let reader = AnyPool::connect(&url).await.unwrap();
+    if version == 52 {
+        for (change, column, undo) in [
+            (
+                "ALTER TABLE requests ALTER COLUMN backfill_hold SET DEFAULT 1",
+                "backfill_hold",
+                "ALTER TABLE requests ALTER COLUMN backfill_hold SET DEFAULT 0",
+            ),
+            (
+                "ALTER TABLE client_keys ALTER COLUMN deleting_at SET NOT NULL",
+                "deleting_at",
+                "ALTER TABLE client_keys ALTER COLUMN deleting_at DROP NOT NULL",
+            ),
+            (
+                "ALTER TABLE providers ADD COLUMN unexpected TEXT",
+                "unexpected",
+                "ALTER TABLE providers DROP COLUMN unexpected",
+            ),
+        ] {
+            sqlx::query(change).execute(&reader).await.unwrap();
+            let err = migrate_sqlite_to_postgres(&path, &target)
+                .await
+                .unwrap_err();
+            assert!(err.contains(column));
+            sqlx::query(undo).execute(&reader).await.unwrap();
+        }
+    }
+    migrate_sqlite_to_postgres(&path, &target).await.unwrap();
+    let held: i32 = sqlx::query_scalar("SELECT backfill_hold FROM requests WHERE id = 'r'")
+        .fetch_one(&reader)
+        .await
+        .unwrap();
+    let deleting: Option<String> =
+        sqlx::query_scalar("SELECT deleting_at FROM providers WHERE name = 'legacy'")
+            .fetch_one(&reader)
+            .await
+            .unwrap();
+    assert_eq!(held, i32::from(version >= 54));
+    assert_eq!(
+        deleting.as_deref(),
+        (version >= 53).then_some("2026-01-01T00:00:00Z")
+    );
+    reader.close().await;
+}
+
 async fn run_migration_case(url: String) {
     install_drivers();
     let directory = tempdir().expect("a temporary directory for the SQLite source");

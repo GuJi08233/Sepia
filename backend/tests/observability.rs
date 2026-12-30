@@ -593,6 +593,7 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
             .await
             .unwrap();
         store.save_response_body(&id, "{}").await.unwrap();
+        store.finish_request(&id, "success", 0, 0, 0).await.unwrap();
         ids.push(id);
     }
     // The clear runs as a job: the DELETE only starts it and answers at
@@ -662,6 +663,8 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         .unwrap();
     assert_eq!(again.status(), 202);
     let again: Value = again.json().await.unwrap();
+    assert!(started["id"].is_string());
+    assert_eq!(again["id"], started["id"]);
     assert_eq!(again["started_at"], started["started_at"]);
 
     // Inference-style inserts while the clear runs must never starve; the
@@ -695,20 +698,15 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         .await
         .unwrap();
     let remaining = store.requests().await.unwrap();
-    // Every pre-existing row is gone; rows created during the clear may
-    // survive (the clear is a point-in-time sweep, not a table lock).
+    // The job only clears history through its start time.
     for id in &ids {
         assert!(store.request_bodies(id).await.unwrap().is_none());
         assert!(remaining.iter().all(|record| &record.id != id));
     }
     assert!(remaining.iter().all(|record| inserted.contains(&record.id)));
-    // The job counted exactly the seeded rows plus whichever inserts a later
-    // batch swept up.
-    let swept_inserts = inserted
-        .iter()
-        .filter(|id| remaining.iter().all(|record| record.id != **id))
-        .count() as u64;
-    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 250 + swept_inserts);
+    assert_eq!(remaining.len(), inserted.len());
+    assert_eq!(job["id"], started["id"]);
+    assert_eq!(job["deleted_rows"], 250);
 }
 
 #[tokio::test]

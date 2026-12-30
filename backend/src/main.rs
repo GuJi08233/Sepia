@@ -229,6 +229,9 @@ async fn start_gateway(
             )
         })?;
     store.verify_keystore(&keys).await?;
+    let request_clear_jobs = sepia_gateway::request_clear::RequestClearJobs::recover(&store)
+        .await
+        .map_err(|_| "request clear job recovery failed")?;
     store
         .recover_orphaned_requests()
         .await
@@ -313,7 +316,7 @@ async fn start_gateway(
         metadata_sync_jobs: Default::default(),
         proxy_refresh_jobs: Default::default(),
         site_sync_jobs: Default::default(),
-        request_clear_jobs: Default::default(),
+        request_clear_jobs,
         plugin_install_jobs: Default::default(),
         backup_import_jobs: Default::default(),
     };

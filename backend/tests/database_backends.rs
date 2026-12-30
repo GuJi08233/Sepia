@@ -6,6 +6,8 @@
 //! * a throwaway SQLite file (always runs),
 //! * PostgreSQL, when `SEPIA_TEST_POSTGRES_URL` names a dedicated test server,
 //! * MySQL, when `SEPIA_TEST_MYSQL_URL` names a dedicated test server.
+//! * MySQL grant checks use a separate `SEPIA_TEST_MYSQL_GRANTS_URL` on a
+//!   disposable server with permission to create, grant to and drop a test user.
 //!
 //! A remote run creates an empty temporary database on that server, lets the
 //! gateway run every migration from scratch, and drops only the database it
@@ -101,7 +103,11 @@ impl IsolatedDatabase {
             .connect(base_url)
             .await
             .map_err(|error| format!("cannot connect to the test server: {error}"))?;
-        let name = temporary_database_name(kind);
+        let mut name = temporary_database_name(kind);
+        if kind == DatabaseKind::MySql {
+            // Underscores in a MySQL database grant can be wildcards.
+            name.retain(|c| c != '_');
+        }
         let statement = match kind {
             DatabaseKind::Postgres => format!("CREATE DATABASE \"{name}\""),
             DatabaseKind::MySql => {
@@ -276,6 +282,367 @@ async fn mysql_backend_contract_when_test_server_configured() {
         return;
     };
     run_remote_contract(DatabaseKind::MySql, "MySQL", &base_url).await;
+}
+
+#[tokio::test]
+async fn mysql_rejects_partial_ddl_before_replay() {
+    let Some(base_url) = configured_test_server(MYSQL_URL, DatabaseKind::MySql) else {
+        return;
+    };
+    for stage in [
+        "empty_history",
+        "dirty_initial",
+        "upgrade_v4",
+        "upgrade_v14",
+        "early_index",
+        "missing_index_column",
+        "backfill",
+        "conflict",
+        "width",
+        "job",
+        "job_only",
+        "first",
+        "last",
+        "checksum",
+        "upgrade",
+    ] {
+        let isolated = IsolatedDatabase::create(DatabaseKind::MySql, &base_url)
+            .await
+            .unwrap();
+        let outcome = tokio::spawn(mysql_ddl_case(isolated.url(), stage)).await;
+        isolated.teardown().await;
+        report(outcome);
+    }
+}
+
+async fn migrate_mysql_through(pool: &sqlx::AnyPool, before: i64) {
+    let old = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            sepia_gateway::MYSQL_MIGRATIONS
+                .iter()
+                .filter(|m| m.version <= before)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn mysql_limited_grants_leave_empty_and_v17_databases_unchanged() {
+    mysql_grants_fixture(17).await;
+}
+
+#[tokio::test]
+async fn mysql_missing_update_on_the_new_table_leaves_v19_unchanged() {
+    mysql_grants_fixture(19).await;
+}
+
+async fn mysql_grants_fixture(upgrade_from: i64) {
+    let Some(base) = configured_test_server("SEPIA_TEST_MYSQL_GRANTS_URL", DatabaseKind::MySql)
+    else {
+        return;
+    };
+    let db = IsolatedDatabase::create(DatabaseKind::MySql, &base)
+        .await
+        .unwrap();
+    let name = format!("sepia_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+    let account = format!("'{name}'@'%'");
+    let mut url = url::Url::parse(&db.url()).unwrap();
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    url.set_username(&name).unwrap();
+    url.set_password(Some(&password)).unwrap();
+    let create = format!("CREATE USER {account} IDENTIFIED BY '{password}'");
+    if sqlx::Executor::execute(&db.admin, create.as_str())
+        .await
+        .is_err()
+    {
+        db.teardown().await;
+        panic!("could not provision temporary MySQL test user");
+    }
+    let outcome = tokio::spawn(mysql_grants_case(
+        db.url(),
+        url.to_string(),
+        db.name.clone(),
+        account.clone(),
+        upgrade_from,
+    ))
+    .await;
+    let drop_user = format!("DROP USER {account}");
+    let dropped = sqlx::Executor::execute(&db.admin, drop_user.as_str()).await;
+    db.teardown().await;
+    assert!(
+        dropped.is_ok(),
+        "could not remove temporary MySQL test user"
+    );
+    report(outcome);
+}
+
+async fn mysql_grants_case(
+    admin: String,
+    url: String,
+    database: String,
+    account: String,
+    upgrade_from: i64,
+) {
+    use sepia_gateway::db_settings;
+    let pool = sqlx::AnyPool::connect(&admin).await.unwrap();
+    let config = db_settings::DatabaseConfig {
+        kind: DatabaseKind::MySql,
+        url,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    if upgrade_from == 19 {
+        migrate_mysql_through(&pool, 19).await;
+        // UPDATE covers every existing table, including migration history,
+        // but startup recovery will also update the table created by 0020.
+        let grant = format!("GRANT SELECT, INSERT, DELETE, CREATE ON `{database}`.* TO {account}");
+        sqlx::Executor::execute(&pool, grant.as_str())
+            .await
+            .unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        for table in tables {
+            let grant = format!("GRANT UPDATE ON `{database}`.`{table}` TO {account}");
+            sqlx::Executor::execute(&pool, grant.as_str())
+                .await
+                .unwrap();
+        }
+        let error = db_settings::preflight(&config, dir.path(), &KeyStore::testing(), "connect")
+            .await
+            .unwrap_err();
+        assert!(error.contains("MySQL migration 20 (grants, last successful 19)"));
+        let error = Store::connect_url(&config.url).await.err().unwrap();
+        assert!(error.contains("MySQL migration 20 (grants, last successful 19)"));
+        let created: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'request_clear_job'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(created, 0);
+        let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(versions, 19);
+        let grant = format!("GRANT UPDATE ON `{database}`.* TO {account}");
+        sqlx::Executor::execute(&pool, grant.as_str())
+            .await
+            .unwrap();
+        Store::connect_url(&config.url).await.unwrap();
+        pool.close().await;
+        return;
+    }
+    let grant = format!(
+        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, REFERENCES ON `{database}`.* TO {account}"
+    );
+    sqlx::Executor::execute(&pool, grant.as_str())
+        .await
+        .unwrap();
+    for version in [0, upgrade_from] {
+        if version == 17 {
+            migrate_mysql_through(&pool, version).await;
+            let alter = format!("GRANT ALTER ON `{database}`.client_keys TO {account}");
+            sqlx::Executor::execute(&pool, alter.as_str())
+                .await
+                .unwrap();
+        }
+        let error = db_settings::test_connection(&config, dir.path())
+            .await
+            .unwrap_err();
+        assert!(error.contains("grants"));
+        let error = Store::connect_url(&config.url).await.err().unwrap();
+        assert!(error.contains("grants"));
+        if version == 0 {
+            let tables: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(tables, 0);
+        } else {
+            let added: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND column_name = 'deleting_at'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(added, 0);
+            let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(versions, 17);
+        }
+    }
+    // Grant the remaining ALTERs by table. No database-wide ALTER is needed.
+    for table in [
+        "providers",
+        "requests",
+        "usage_hourly",
+        "usage_hourly_dirty",
+    ] {
+        let alter = format!("GRANT ALTER ON `{database}`.`{table}` TO {account}");
+        sqlx::Executor::execute(&pool, alter.as_str())
+            .await
+            .unwrap();
+    }
+    Store::connect_url(&config.url).await.unwrap();
+    pool.close().await;
+}
+
+async fn mysql_ddl_case(url: String, stage: &str) {
+    use sepia_gateway::{MYSQL_MIGRATIONS, db_settings};
+    let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+    let before = match stage {
+        "empty_history" | "dirty_initial" => 0,
+        "upgrade_v4" => 4,
+        "upgrade_v14" | "early_index" | "missing_index_column" => 14,
+        "backfill" => 16,
+        "conflict" => 17,
+        "job_only" => 19,
+        _ => 18,
+    };
+    migrate_mysql_through(&pool, before).await;
+    if stage == "empty_history" {
+        let config = db_settings::DatabaseConfig {
+            kind: DatabaseKind::MySql,
+            url: url.clone(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let result = db_settings::test_connection(&config, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(result["empty"], true);
+    }
+    if matches!(
+        stage,
+        "upgrade" | "upgrade_v4" | "upgrade_v14" | "empty_history"
+    ) {
+        Store::connect_url(&url).await.unwrap();
+        Store::connect_url(&url).await.unwrap();
+        pool.close().await;
+        return;
+    }
+    let migration = MYSQL_MIGRATIONS.iter().find(|m| m.version == 19).unwrap();
+    let expected = match stage {
+        "dirty_initial" => {
+            let initial = MYSQL_MIGRATIONS.iter().next().unwrap();
+            sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (1, 'interrupted', FALSE, ?, -1)")
+                .bind(initial.checksum.as_ref()).execute(&pool).await.unwrap();
+            "dirty"
+        }
+        "early_index" => {
+            sqlx::query("CREATE INDEX attempts_serving ON attempts (id)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            "preflight"
+        }
+        "missing_index_column" => {
+            sqlx::query("ALTER TABLE attempts DROP COLUMN model")
+                .execute(&pool)
+                .await
+                .unwrap();
+            "preflight"
+        }
+        "backfill" => {
+            sqlx::query(
+                "ALTER TABLE site_replication ADD COLUMN backfill_count BIGINT NOT NULL DEFAULT 0",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            "preflight"
+        }
+        "job" | "job_only" => {
+            sqlx::query("CREATE TABLE request_clear_job (id BIGINT PRIMARY KEY)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            "preflight"
+        }
+        "conflict" => {
+            // A later statement would fail after two columns and an index.
+            sqlx::query("CREATE INDEX attempts_provider ON attempts (id)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            "preflight"
+        }
+        "width" => {
+            sqlx::query("ALTER TABLE usage_hourly_dirty MODIFY COLUMN hour VARCHAR(32) NOT NULL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            "preflight"
+        }
+        "checksum" => {
+            sqlx::query(
+                "UPDATE _sqlx_migrations SET checksum = REVERSE(checksum) WHERE version = 18",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            "checksum"
+        }
+        _ => {
+            // Reproduce both crash windows without killing a shared server.
+            sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (19, 'interrupted', FALSE, ?, -1)")
+                .bind(migration.checksum.as_ref()).execute(&pool).await.unwrap();
+            if stage == "first" {
+                sqlx::query(
+                    "ALTER TABLE requests ADD COLUMN backfill_hold INTEGER NOT NULL DEFAULT 0",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::Executor::execute(&pool, migration.sql.as_ref())
+                    .await
+                    .unwrap();
+            }
+            "dirty"
+        }
+    };
+    let config = db_settings::DatabaseConfig {
+        kind: DatabaseKind::MySql,
+        url,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let error = db_settings::test_connection(&config, dir.path())
+        .await
+        .unwrap_err();
+    assert!(error.contains(expected));
+    for _ in 0..2 {
+        let error = Store::connect_url(&config.url).await.err().unwrap();
+        assert!(error.contains(expected));
+        assert!(error.contains("backup"));
+        assert_eq!(db_settings::sanitize_error(&error), error);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND column_name = 'deleting_at' AND table_name IN ('providers', 'client_keys')")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(count, if before < 18 { 0 } else { 2 });
+    if before == 14 {
+        let indexes: Vec<String> = sqlx::query_scalar("SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'requests' AND index_name IN ('requests_created', 'requests_window', 'requests_status_created')")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(indexes, ["requests_created"]);
+    }
+    if matches!(stage, "backfill" | "job") {
+        let column = if stage == "backfill" {
+            "origin_site"
+        } else {
+            "backfill_hold"
+        };
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'requests' AND column_name = ?")
+            .bind(column).fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
+    let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(versions, before + i64::from(expected == "dirty"));
+    pool.close().await;
 }
 
 async fn run_remote_contract(kind: DatabaseKind, label: &str, base_url: &str) {
@@ -1375,6 +1742,47 @@ async fn backend_contract(backend: Backend) {
         "{analytics}"
     );
 
+    // Clear between creating a realtime request and inserting its session.
+    let connecting = store
+        .begin_request(client.id, ProviderProtocol::OpenAI, "scoped-a")
+        .await
+        .unwrap();
+    let job = sepia_gateway::request_clear::start_clear(&state)
+        .await
+        .unwrap();
+    let drain = store
+        .maintenance()
+        .enter(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let recovered = sepia_gateway::request_clear::RequestClearJobs::recover(&store)
+        .await
+        .unwrap();
+    let snapshot = recovered.get().unwrap().snapshot();
+    assert_eq!(snapshot.id, job.snapshot().id);
+    assert_eq!(snapshot.phase, "done");
+    assert_eq!(snapshot.deleted_rows, expected as u64);
+    drop(drain);
+
+    store.clear_requests(None).await.unwrap();
+    let remaining = store.requests().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, connecting);
+    store
+        .begin_realtime_session(
+            "session",
+            &connecting,
+            "websocket",
+            "generic",
+            "scoped-a",
+            provider.id,
+        )
+        .await
+        .unwrap();
+    store
+        .finish_request(&connecting, "failed", 0, 0, 0)
+        .await
+        .unwrap();
     store.clear_requests(None).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
 }

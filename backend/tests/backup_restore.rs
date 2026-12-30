@@ -14,6 +14,7 @@ use sepia_gateway::{
     server::{AppState, app},
 };
 use serde_json::{Value, json};
+use tempfile::tempdir;
 #[path = "support/private_tempdir.rs"]
 mod private_tempdir;
 use private_tempdir::private_tempdir;
@@ -226,6 +227,32 @@ async fn login(base: &str, username: &str) -> String {
 // ---------------------------------------------------------------------------
 // SQLite: always runs
 // ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_uses_the_open_database_in_a_literal_backslash_directory() {
+    use sepia_gateway::db_settings::{resolve_url, sqlite_config};
+
+    let directory = tempdir().unwrap();
+    let data = directory.path().join(r"a\b");
+    std::fs::create_dir(&data).unwrap();
+    let url = resolve_url(&sqlite_config("sepia.db").unwrap(), &data).unwrap();
+    let store = Store::connect_url(&url).await.unwrap();
+    assert!(data.join("sepia.db").is_file());
+    let state = state_for(store, &data, KeyStore::testing()).await;
+    seed(&state.store, &state.keys, "Live").await;
+
+    // The slash-separated file is a valid, different database.
+    let _other = Store::connect(&directory.path().join("a/b/sepia.db"))
+        .await
+        .unwrap();
+    let record = create_backup(&state, true).await;
+    let archive = data.join("backups").join(format!("{}.sepia", record.id));
+    let snapshot = directory.path().join("snapshot.db");
+    backup::decrypt_archive(&archive, &snapshot, RECOVERY_PHRASE).unwrap();
+    let copy = Store::connect(&snapshot).await.unwrap();
+    assert_seeded(&copy, &state.keys, "Live").await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_replaces_the_active_database_with_the_backup() {

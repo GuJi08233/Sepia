@@ -687,8 +687,6 @@ impl Store {
     // A sweep can stop after any commit. Persist every affected hour with
     // the deletion so a restart or late history cannot hide a partial hour.
     async fn prune_request_batch(&self, cutoff: &str) -> Result<u64, String> {
-        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
-
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -703,16 +701,26 @@ impl Store {
         .fetch_all(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
+        let affected = self.delete_request_rows(&mut tx, &rows).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(affected)
+    }
+
+    pub(crate) async fn delete_request_rows(
+        &self,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        rows: &[(String, String)],
+    ) -> Result<u64, String> {
+        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
+
         if rows.is_empty() {
-            tx.commit().await.map_err(|e| e.to_string())?;
             return Ok(0);
         }
-
         let placeholders = vec!["?"; rows.len()].join(", ");
         let sql = format!("DELETE FROM requests WHERE id IN ({placeholders})");
         let mut query = sqlx::query(&sql);
         let mut hours = std::collections::BTreeSet::new();
-        for (id, created_at) in &rows {
+        for (id, created_at) in rows {
             query = query.bind(id);
             // A row whose timestamp cannot be parsed still gets deleted; it
             // only has no hour to mark dirty (the same rule as detach_rows).
@@ -721,12 +729,11 @@ impl Store {
             }
         }
         let affected = query
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?
             .rows_affected();
-        remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        remember_dirty_hours(tx, self.pool.kind(), hours).await?;
         Ok(affected)
     }
 

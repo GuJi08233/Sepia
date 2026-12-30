@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
+import { isClearJob, isSynchronousClear, type RequestClearJob } from '../request-clear'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { isSiteLocalSetting } from '../site'
 import { changedServerSettings, interfacePreferenceKeys, parseKeyLoginMaxFailed, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys } from '../settings'
@@ -160,14 +161,6 @@ function SelectField({
       onChange={onChange}
     />
   )
-}
-
-/** The clear-history job: `DELETE /api/v1/requests` starts it and `GET /api/v1/requests/clear` reports its progress. */
-type RequestClearJob = {
-  started_at?: string
-  phase?: 'deleting' | 'done' | 'failed'
-  deleted_rows: number
-  error: string | null
 }
 
 type Patch = Partial<Settings>
@@ -356,26 +349,39 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
       clearHistoryMounted.current = false
     }
   }, [])
+  const [lastClearFailure, setLastClearFailure] = useState<RequestClearJob | null>(null)
+  useEffect(() => {
+    if (!isAdmin || clearHistoryOpen) return
+    let current = true
+    void api<unknown>('/api/v1/requests/clear').then((job) => {
+      if (current) setLastClearFailure(isClearJob(job) && job.phase === 'failed' ? job : null)
+    }).catch(() => { /* Older gateways have no job endpoint. */ })
+    return () => { current = false }
+  }, [isAdmin, clearHistoryOpen])
   const clearHistory = async () => {
-    // The clear runs as a job: the DELETE starts it, the dialog follows the
-    // deleted row count until the job ended, then the emptied log is re-read.
-    // (An older gateway answers the finished clear with no job.)
     setClearHistoryProgress(0)
     try {
-      let job = await api<RequestClearJob>('/api/v1/requests', { method: 'DELETE' })
-      while (job.phase === 'deleting') {
-        await new Promise<void>((resume) => setTimeout(resume, 1000))
-        if (!clearHistoryMounted.current) return
-        job = await api<RequestClearJob>('/api/v1/requests/clear')
-        setClearHistoryProgress(job.deleted_rows)
+      const started = await api<unknown>('/api/v1/requests', { method: 'DELETE' })
+      if (!isSynchronousClear(started)) {
+        if (!isClearJob(started)) throw new Error(t('clearHistoryFailed'))
+        let job = started
+        while (job.phase === 'deleting') {
+          await new Promise<void>((resume) => setTimeout(resume, 1000))
+          if (!clearHistoryMounted.current) return
+          const update = await api<unknown>('/api/v1/requests/clear')
+          if (!isClearJob(update, started)) throw new Error(t('clearHistoryFailed'))
+          job = update
+          setClearHistoryProgress(job.deleted_rows)
+        }
+        if (job.phase === 'failed') {
+          setLastClearFailure(job)
+          if (job.deleted_rows) await refresh(undefined, ['requests', 'analytics'])
+          notify(`${t('clearHistoryFailed')} ${job.error ?? ''}`.trim())
+          return
+        }
       }
-      if (job.phase === 'failed') {
-        setClearHistoryProgress(null)
-        notify(`${t('clearHistoryFailed')} ${job.error ?? ''}`.trim())
-        return
-      }
+      setLastClearFailure(null)
       setClearHistoryOpen(false)
-      setClearHistoryProgress(null)
       await refresh(undefined, ['requests', 'analytics'])
       notify(t('historyCleared'))
     } catch (cause) {
@@ -944,6 +950,11 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                       {t('clearHistory')}
                     </button>
                   </div>
+                  {lastClearFailure && (
+                    <p className="setting-note" role="status">
+                      {t('clearHistoryStopped', { count: lastClearFailure.deleted_rows })} {lastClearFailure.error}
+                    </p>
+                  )}
                   {requests.length === 0 && (
                     <div className="empty-state">{t('noRequestsToClear')}</div>
                   )}

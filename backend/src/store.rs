@@ -414,16 +414,22 @@ async fn migrate(
     use sqlx::migrate::Migrate;
 
     /// Every applied migration as `(version, execution time in nanoseconds)`.
-    /// The table is created first, as the migrator itself does, so a database
-    /// without it yet reads as nothing applied.
+    /// On MySQL even the history table must wait for the locked preflight.
     async fn applied(pool: &crate::database::DatabasePool) -> Result<Vec<(i64, i64)>, String> {
         let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
-        connection
-            .ensure_migrations_table()
-            .await
-            .map_err(|e| e.to_string())?;
+        if pool.kind() == crate::database::DatabaseKind::MySql {
+            let tables = crate::db_settings::fetch_tables(&mut connection, pool.kind()).await?;
+            if !tables.iter().any(|t| t == "_sqlx_migrations") {
+                return Ok(Vec::new());
+            }
+        } else {
+            connection
+                .ensure_migrations_table()
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let rows = sqlx::query("SELECT version, execution_time FROM _sqlx_migrations")
-            .fetch_all(pool.raw())
+            .fetch_all(&mut *connection)
             .await
             .map_err(|e| e.to_string())?;
         Ok(rows
@@ -456,10 +462,41 @@ async fn migrate(
             }
         }
     }
-    migrations
-        .run(pool.raw())
-        .await
-        .map_err(|e| e.to_string())?;
+    if pool.kind() == crate::database::DatabaseKind::MySql {
+        // Direct connections can bypass the console preflight. Check again
+        // under SQLx's migration lock, then use its normal checksum and apply
+        // path on the same connection without taking a second lock.
+        let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
+        connection.lock().await.map_err(|e| e.to_string())?;
+        let outcome = async {
+            let tables = crate::db_settings::fetch_tables(&mut connection, pool.kind()).await?;
+            crate::db_settings::check_migrations(&mut connection, pool.kind(), &tables).await?;
+            let locked = sqlx::migrate::Migrator {
+                migrations: std::borrow::Cow::Borrowed(&crate::MYSQL_MIGRATIONS.migrations),
+                locking: false,
+                ..sqlx::migrate::Migrator::DEFAULT
+            };
+            locked.run_direct(&mut *connection).await.map_err(|e| {
+                use crate::db_settings::mysql::failure;
+                use sqlx::migrate::MigrateError;
+                match e {
+                    MigrateError::ExecuteMigration(_, v) => failure(v, v - 1, "DDL"),
+                    MigrateError::Dirty(v) => failure(v, v - 1, "dirty"),
+                    MigrateError::VersionMismatch(v) => failure(v, v - 1, "checksum"),
+                    _ => crate::db_settings::sanitize_error(&e.to_string()),
+                }
+            })
+        }
+        .await;
+        let release = connection.unlock().await;
+        outcome?;
+        release.map_err(|e| e.to_string())?;
+    } else {
+        migrations
+            .run(pool.raw())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     if before.is_empty() {
         return Ok(());
     }

@@ -735,15 +735,212 @@ async fn readonly_sqlite_file_is_rejected_before_connecting() {
 }
 
 #[tokio::test]
-async fn sqlite_does_not_need_a_raw_instance_lock() {
+async fn sqlite_instance_lock_guards_recovery_across_database_paths() {
+    use sepia_gateway::db_settings::acquire_instance_lock_raw;
+
     let directory = tempfile::tempdir().unwrap();
-    let lock = sepia_gateway::db_settings::acquire_instance_lock_raw(
-        &sqlite("sepia.db"),
-        directory.path(),
-    )
-    .await
-    .unwrap();
-    assert!(lock.is_none());
+    let path = directory.path();
+    let config = sqlite("sepia.db");
+    let guard = acquire_instance_lock_raw(&config, path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!path.join("sepia.db").exists());
+    migrated_fixture(path, "sepia.db", None).await;
+    let absolute = DatabaseConfig {
+        kind: DatabaseKind::Sqlite,
+        url: resolve_url(&config, path).unwrap(),
+    };
+    let other = tempfile::tempdir().unwrap();
+    assert!(
+        acquire_instance_lock_raw(&absolute, other.path())
+            .await
+            .is_err()
+    );
+    assert!(
+        acquire_instance_lock_raw(&sqlite("other.db"), path)
+            .await
+            .is_ok()
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(path.join("sepia.db"), path.join("alias.db")).unwrap();
+        assert!(
+            acquire_instance_lock_raw(&sqlite("alias.db"), path)
+                .await
+                .is_err()
+        );
+    }
+    drop(guard);
+    assert!(
+        acquire_instance_lock_raw(&absolute, other.path())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_encoded_separator_uses_the_same_preflight_target_and_lock() {
+    use sepia_gateway::db_settings::acquire_instance_lock_raw;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let keys = KeyStore::testing();
+    let file = migrated_fixture(&nested, "sepia.db", Some(&keys)).await;
+    let config = sqlite("sepia.db");
+    let url = resolve_url(&config, &nested).unwrap();
+    let alias = DatabaseConfig {
+        kind: DatabaseKind::Sqlite,
+        url: url.replace("nested/sepia.db", "nested%5Csepia.db"),
+    };
+    assert_eq!(sqlite_path(&alias.url).unwrap(), file);
+    assert_eq!(resolve_url(&alias, root).unwrap(), url);
+    let result = preflight(&alias, root, &keys, "connect").await.unwrap();
+    assert!(result.marker_present);
+    assert_eq!(result.target_id, target_id(&config, &nested).unwrap());
+
+    let _guard = acquire_instance_lock_raw(&config, &nested)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(acquire_instance_lock_raw(&alias, root).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_rejects_parent_segments_before_locking_a_symlink_alias() {
+    use sepia_gateway::db_settings::acquire_instance_lock_raw;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let data = root.join("data");
+    let nested = root.join("other/nested");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(nested, data.join("link")).unwrap();
+    let config = sqlite("sepia.db");
+    let url = resolve_url(&config, &data).unwrap();
+    let _guard = acquire_instance_lock_raw(&config, &data)
+        .await
+        .unwrap()
+        .unwrap();
+    for path in ["link/../sepia.db", "link%5C%2e%2E%5Csepia.db"] {
+        let alias = DatabaseConfig {
+            kind: DatabaseKind::Sqlite,
+            url: url.replace("sepia.db", path),
+        };
+        assert!(sqlite_path(&alias.url).is_err());
+        assert!(resolve_url(&alias, root).is_err());
+        assert!(target_id(&alias, root).is_err());
+        assert!(
+            preflight(&alias, root, &KeyStore::testing(), "connect")
+                .await
+                .is_err()
+        );
+        assert!(acquire_instance_lock_raw(&alias, root).await.is_err());
+    }
+    // A relative database name can inherit the same ambiguity from the data directory.
+    let ambiguous = data.join("link/..");
+    assert!(resolve_url(&config, &ambiguous).is_err());
+    assert!(
+        acquire_instance_lock_raw(&config, &ambiguous)
+            .await
+            .is_err()
+    );
+    assert!(!root.join("other/sepia.db.sepia.lock").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_does_not_create_an_empty_database_beside_a_legacy_unix_path() {
+    assert_missing_sqlite_target_blocked(r"a\b", "a/b", "legacy").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_rejects_parent_segments_exposed_by_legacy_unix_separators() {
+    // The legacy URL resolved to live/sepia.db even though x does not exist.
+    assert_missing_sqlite_target_blocked(r"x\..\live", "live", "traversal").await;
+}
+
+#[cfg(unix)]
+async fn assert_missing_sqlite_target_blocked(literal: &str, legacy: &str, reason: &str) {
+    use sepia_gateway::db_settings::acquire_instance_lock_raw;
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join(literal);
+    let legacy = directory.path().join(legacy);
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir_all(&legacy).unwrap();
+    let keys = KeyStore::testing();
+    migrated_fixture(&legacy, "sepia.db", Some(&keys)).await;
+    let config = sqlite("sepia.db");
+    let error = resolve_url(&config, &data).unwrap_err();
+    assert!(error.contains(reason), "{error}");
+    assert!(target_id(&config, &data).is_err());
+    assert!(
+        verify_existing_keystore(&config, &data, &keys)
+            .await
+            .is_err()
+    );
+    assert!(preflight(&config, &data, &keys, "connect").await.is_err());
+    assert!(acquire_instance_lock_raw(&config, &data).await.is_err());
+    assert!(!data.join("sepia.db").exists());
+    assert!(!data.join("sepia.db.sepia.lock").exists());
+
+    let explicit = DatabaseConfig {
+        kind: DatabaseKind::Sqlite,
+        url: resolve_url(&config, &legacy).unwrap(),
+    };
+    let result = preflight(&explicit, &data, &keys, "connect").await.unwrap();
+    assert!(result.marker_present);
+    assert_eq!(result.target_id, target_id(&config, &legacy).unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_rejects_an_existing_empty_database_beside_a_legacy_unix_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join(r"a\b");
+    let legacy = directory.path().join("a/b");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir_all(&legacy).unwrap();
+    let keys = KeyStore::testing();
+    let config = sqlite("sepia.db");
+    let path = data.join("sepia.db");
+
+    // Materialize a valid SQLite header without adding any tables.
+    let url = resolve_url(&config, &data).unwrap();
+    let mut connection = SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("VACUUM")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    let before = contents(&path);
+    assert!(before.starts_with(b"SQLite format 3\0"));
+    let initial = preflight(&config, &data, &keys, "connect").await.unwrap();
+    assert!(initial.empty);
+
+    let old = migrated_fixture(&legacy, "sepia.db", Some(&keys)).await;
+    let error = verify_existing_keystore(&config, &data, &keys)
+        .await
+        .unwrap_err();
+    assert!(error.contains("legacy"), "{error}");
+    assert!(preflight(&config, &data, &keys, "connect").await.is_err());
+    assert!(test_connection(&config, &data).await.is_err());
+    assert_eq!(contents(&path), before);
+
+    // An existing Sepia schema at the literal path remains usable.
+    std::fs::copy(old, &path).unwrap();
+    let marker = verify_existing_keystore(&config, &data, &keys)
+        .await
+        .unwrap();
+    assert!(marker);
 }
 
 #[cfg(unix)]

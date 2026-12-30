@@ -82,10 +82,14 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "mcp_audit",
 ];
 
-/// Tables derived from the request rows (`rollup.rs`). They are rebuilt from
-/// the imported data and are never imported, like the SQLite bookkeeping.
-pub(crate) const DERIVED_TABLES: &[&str] =
-    &["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"];
+/// Database-local tables. Rollups are rebuilt and the source database's
+/// clear job must never follow the imported history to a different target.
+pub(crate) const DERIVED_TABLES: &[&str] = &[
+    "usage_hourly",
+    "usage_hourly_dirty",
+    "usage_rollup_meta",
+    "request_clear_job",
+];
 
 /// Tables an older source database may predate. A destination always has them
 /// Tables an older source database may predate. A destination always has them
@@ -101,14 +105,28 @@ pub(crate) const OPTIONAL_TABLES: &[&str] = &[
     "model_fingerprint_runs",
 ];
 
-/// Destination columns added after older source databases were created. They
-/// are nullable, so an old source imports NULL for them instead of failing the
-/// schema preflight.
-const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
-    ("client_keys", "client_key_nonce"),
-    ("client_keys", "client_key_ciphertext"),
-    ("requests", "priced"),
-];
+struct TargetColumn {
+    data_type: String,
+    can_omit: bool,
+}
+
+/// Only the published defaults are safe when an older source lacks a column.
+/// Existing source columns always participate in the explicit INSERT.
+fn can_omit_column(
+    table: &str,
+    column: &str,
+    data_type: &str,
+    required: bool,
+    default: Option<&str>,
+) -> bool {
+    match (table, column) {
+        ("client_keys", "client_key_nonce" | "client_key_ciphertext" | "deleting_at")
+        | ("providers", "deleting_at") => data_type == "text" && !required && default.is_none(),
+        ("requests", "priced") => data_type == "bigint" && !required && default.is_none(),
+        ("requests", "backfill_hold") => data_type == "integer" && required && default == Some("0"),
+        _ => false,
+    }
+}
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
 pub(crate) const BOOLEAN_COLUMNS: &[(&str, &str)] = &[
@@ -450,7 +468,7 @@ async fn validate_schema(
             ));
         }
         for extra in target_names.difference(&source_names) {
-            if is_added_nullable_column(table, extra) {
+            if target_table[*extra].can_omit {
                 continue;
             }
             issues.push(format!(
@@ -458,7 +476,7 @@ async fn validate_schema(
             ));
         }
         for column in columns {
-            let Some(target_type) = target_table.get(&column.name) else {
+            let Some(target_type) = target_table.get(&column.name).map(|c| &c.data_type) else {
                 continue;
             };
             let accepted = match column.kind {
@@ -484,8 +502,8 @@ async fn validate_schema(
         if !expected.contains(table.as_str()) {
             continue;
         }
-        for (column, data_type) in columns {
-            if base_data_type(data_type) == "boolean"
+        for (column, target) in columns {
+            if base_data_type(&target.data_type) == "boolean"
                 && !expected_booleans.contains(&(table.as_str(), column.as_str()))
             {
                 issues.push(format!(
@@ -498,6 +516,7 @@ async fn validate_schema(
         match target_columns
             .get(*table)
             .and_then(|columns| columns.get(*column))
+            .map(|c| &c.data_type)
         {
             Some(data_type) if base_data_type(data_type) == "boolean" => {}
             Some(data_type) => issues.push(format!(
@@ -512,8 +531,15 @@ async fn validate_schema(
     if issues.is_empty() {
         Ok(schema)
     } else {
+        let version =
+            sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
+                .fetch_one(&mut *source)
+                .await
+                .ok()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unknown".into());
         Err(format!(
-            "schema mismatch between SQLite source and PostgreSQL destination:\n- {}",
+            "schema mismatch between SQLite source and PostgreSQL destination (source migration {version}). Upgrade a copy of the SQLite source before retrying:\n- {}",
             issues.join("\n- ")
         ))
     }
@@ -575,14 +601,16 @@ pub(crate) fn classify_declared_type(declared: &str) -> Result<ColumnKind, Strin
 
 async fn read_target_columns(
     target: &Store,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+) -> Result<BTreeMap<String, BTreeMap<String, TargetColumn>>, String> {
     let rows = sqlx::query(
         "SELECT c.relname::text AS table_name, \
                 a.attname::text AS column_name, \
-                format_type(a.atttypid, a.atttypmod)::text AS data_type \
+                format_type(a.atttypid, a.atttypmod)::text AS data_type, \
+                a.attnotnull::integer AS required, pg_get_expr(d.adbin, d.adrelid) AS column_default \
            FROM pg_catalog.pg_class c \
            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
+      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum \
           WHERE n.nspname = current_schema() \
             AND c.relkind IN ('r', 'p') \
             AND a.attnum > 0 \
@@ -593,7 +621,7 @@ async fn read_target_columns(
     .await
     .map_err(|error| format!("cannot read PostgreSQL destination schema: {error}"))?;
 
-    let mut tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut tables: BTreeMap<String, BTreeMap<String, TargetColumn>> = BTreeMap::new();
     for row in rows {
         let table: String = row
             .try_get("table_name")
@@ -604,7 +632,19 @@ async fn read_target_columns(
         let data_type: String = row
             .try_get("data_type")
             .map_err(|error| format!("cannot read destination column type: {error}"))?;
-        tables.entry(table).or_default().insert(column, data_type);
+        let required = row
+            .try_get::<i32, _>("required")
+            .map_err(|e| e.to_string())?
+            != 0;
+        let default: Option<String> = row.try_get("column_default").map_err(|e| e.to_string())?;
+        let can_omit = can_omit_column(&table, &column, &data_type, required, default.as_deref());
+        tables.entry(table).or_default().insert(
+            column,
+            TargetColumn {
+                data_type,
+                can_omit,
+            },
+        );
     }
     Ok(tables)
 }
@@ -856,12 +896,6 @@ pub(crate) fn is_optional_table(table: &str) -> bool {
     OPTIONAL_TABLES.contains(&table)
 }
 
-fn is_added_nullable_column(table: &str, column: &str) -> bool {
-    ADDED_NULLABLE_COLUMNS
-        .iter()
-        .any(|(known_table, known_column)| *known_table == table && *known_column == column)
-}
-
 /// `format_type` appends modifiers (`character varying(255)`); compare the
 /// base type only.
 fn base_data_type(data_type: &str) -> &str {
@@ -871,4 +905,36 @@ fn base_data_type(data_type: &str) -> &str {
 fn quote_identifier(identifier: &str) -> String {
     let escaped = identifier.replace('"', "\"\"");
     format!("\"{escaped}\"")
+}
+
+#[test]
+fn legacy_omissions_require_the_exact_column_and_default() {
+    assert!(can_omit_column(
+        "client_keys",
+        "deleting_at",
+        "text",
+        false,
+        None
+    ));
+    assert!(can_omit_column(
+        "providers",
+        "deleting_at",
+        "text",
+        false,
+        None
+    ));
+    assert!(!can_omit_column(
+        "requests",
+        "deleting_at",
+        "text",
+        false,
+        None
+    ));
+    let held = |required, default| {
+        can_omit_column("requests", "backfill_hold", "integer", required, default)
+    };
+    assert!(held(true, Some("0")));
+    assert!(!held(false, Some("0")));
+    assert!(!held(true, None));
+    assert!(!held(true, Some("1 - 1")));
 }

@@ -10,6 +10,8 @@
 //! checksums, keystore continuity, privileges and the instance lock through a
 //! raw connection, never runs migrations and never writes a keystore marker.
 
+pub(crate) mod mysql;
+
 use crate::database::{DatabaseKind, install_drivers};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -31,16 +33,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MESSAGE_LIMIT: usize = 240;
 
+static CREATE_TABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)"#,
+    )
+    .expect("table name pattern")
+});
+
 /// Application tables that a Sepia schema may contain. Derived from the
 /// migration series; `_sqlx_migrations`, `sepia_write_lock` and
 /// `keystore_metadata` are bookkeeping and checked separately.
 static KNOWN_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    static CREATE_TABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)"#,
-        )
-        .expect("table name pattern")
-    });
     let mut known: HashSet<String> = BOOKKEEPING_TABLES
         .iter()
         .map(|table| (*table).to_string())
@@ -348,6 +351,15 @@ enum SqliteLocation {
     Absolute(PathBuf),
 }
 
+// SQLx Any parses a URL and collapses "link/.." before SQLite sees it.
+// The filesystem follows the symlink first, potentially locking another DB.
+fn reject_sqlite_parent_dirs(path: &Path) -> Result<(), String> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err("SQLite database path must not contain traversal".into());
+    }
+    Ok(())
+}
+
 fn parse_sqlite_url(url: &str, allow_absolute: bool) -> Result<SqliteLocation, String> {
     let remainder = url
         .strip_prefix("sqlite://")
@@ -377,7 +389,10 @@ fn parse_sqlite_url(url: &str, allow_absolute: bool) -> Result<SqliteLocation, S
         if !allow_absolute {
             return Err("SQLite database must be a filename inside the data directory".into());
         }
-        let path = PathBuf::from(decoded);
+        // Absolute configuration URLs have always treated backslashes as
+        // separators when connecting. Normalize after decoding, before any
+        // filesystem checks or lock lookup, including on Unix.
+        let path = PathBuf::from(decoded.replace('\\', "/"));
         #[cfg(windows)]
         let path = {
             // `sqlite:///C:/...` decodes to `/C:/...`; the filesystem uses
@@ -390,6 +405,7 @@ fn parse_sqlite_url(url: &str, allow_absolute: bool) -> Result<SqliteLocation, S
                 path
             }
         };
+        reject_sqlite_parent_dirs(&path)?;
         return Ok(SqliteLocation::Absolute(path));
     }
     let path = PathBuf::from(decoded);
@@ -432,6 +448,49 @@ fn sqlite_path_from_location(location: SqliteLocation) -> PathBuf {
 /// Filesystem path encoded by a SQLite URL (absolute stays absolute).
 pub fn sqlite_path(url: &str) -> Result<PathBuf, String> {
     parse_sqlite_url(url, true).map(sqlite_path_from_location)
+}
+
+fn sqlite_path_text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| "SQLite database path is not valid UTF-8".into())
+}
+
+fn guard_sqlite_path(path: &Path, inspection: Option<&Inspection>) -> Result<(), String> {
+    // The instance lock and SQLx URL must refer to the same file.
+    let text = sqlite_path_text(path)?;
+    // Older gateways treated backslashes in Unix data directories as separators.
+    // Check missing files before locking, then use the read-only schema inspection
+    // to catch existing SQLite files that would also trigger first-time setup.
+    if !cfg!(unix) || !text.contains('\\') {
+        return Ok(());
+    }
+    let legacy = PathBuf::from(text.replace('\\', "/"));
+    // SQLx may have collapsed a newly exposed "x/.." even if x never existed.
+    reject_sqlite_parent_dirs(&legacy)?;
+    let exists = |p: &Path| {
+        p.try_exists()
+            .map_err(|_| "SQLite database path is unavailable")
+    };
+    let empty = match inspection {
+        Some(inspection) => inspection.empty,
+        None => !exists(path)?,
+    };
+    if empty && exists(&legacy)? {
+        return Err("A SQLite database exists at the legacy slash-separated path. Select it explicitly or move it into the data directory.".into());
+    }
+    Ok(())
+}
+
+fn resolved_sqlite_path(config: &DatabaseConfig, directory: &Path) -> Result<PathBuf, String> {
+    match parse_sqlite_url(&config.url, true)? {
+        SqliteLocation::Absolute(path) => Ok(path),
+        SqliteLocation::Relative(path) => {
+            reject_sqlite_parent_dirs(directory)?;
+            let path = directory.join(path);
+            guard_sqlite_path(&path, None)?;
+            Ok(path)
+        }
+    }
 }
 
 /// Rejects a SQLite filename that resolves outside the data directory,
@@ -492,15 +551,11 @@ pub fn resolve_url(config: &DatabaseConfig, directory: &Path) -> Result<String, 
     if config.kind != DatabaseKind::Sqlite {
         return Ok(config.url.clone());
     }
-    let location = parse_sqlite_url(&config.url, true)?;
-    let path = match location {
-        SqliteLocation::Absolute(path) => path,
-        SqliteLocation::Relative(path) => directory.join(path),
-    };
-    Ok(sqlite_url(&path, "rwc"))
+    let path = resolved_sqlite_path(config, directory)?;
+    sqlite_url(&path, "rwc")
 }
 
-fn sqlite_url(path: &Path, mode: &str) -> String {
+fn sqlite_url(path: &Path, mode: &str) -> Result<String, String> {
     const ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')
         .add(b'"')
@@ -514,8 +569,10 @@ fn sqlite_url(path: &Path, mode: &str) -> String {
         .add(b'{')
         .add(b'}')
         .add(b'|');
-    let slash = path.to_string_lossy().replace('\\', "/");
-    let encoded = percent_encoding::utf8_percent_encode(&slash, ENCODE).to_string();
+    let slash = sqlite_path_text(path)?;
+    #[cfg(windows)]
+    let slash = &slash.replace('\\', "/");
+    let encoded = percent_encoding::utf8_percent_encode(slash, ENCODE).to_string();
     #[cfg(windows)]
     let encoded = {
         let trimmed = encoded.trim_start_matches('/');
@@ -529,7 +586,7 @@ fn sqlite_url(path: &Path, mode: &str) -> String {
     let prefix = "sqlite:///";
     #[cfg(not(windows))]
     let prefix = "sqlite://";
-    format!("{prefix}{encoded}?mode={mode}")
+    Ok(format!("{prefix}{encoded}?mode={mode}"))
 }
 
 /// Opaque, stable target identity. Never a schema hash: two different
@@ -556,17 +613,11 @@ fn remote_target_id(config: &DatabaseConfig) -> Result<String, String> {
 pub fn target_id(config: &DatabaseConfig, directory: &Path) -> Result<String, String> {
     let identity = match config.kind {
         DatabaseKind::Sqlite => {
-            let location = parse_sqlite_url(&config.url, true)?;
-            let path = match location {
-                SqliteLocation::Absolute(path) => path,
-                SqliteLocation::Relative(path) => directory.join(path),
-            };
-            let normalized = std::fs::canonicalize(&path)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let path = resolved_sqlite_path(config, directory)?;
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let normalized = path.to_string_lossy();
             #[cfg(windows)]
-            let normalized = normalized.to_ascii_lowercase();
+            let normalized = normalized.replace('\\', "/").to_ascii_lowercase();
             format!("sqlite|{normalized}")
         }
         DatabaseKind::Postgres | DatabaseKind::MySql => return remote_target_id(config),
@@ -737,11 +788,7 @@ async fn inspect_target(config: &DatabaseConfig, directory: &Path) -> Result<Ins
     install_drivers();
     let target_id = target_id(config, directory)?;
     if config.kind == DatabaseKind::Sqlite {
-        let location = parse_sqlite_url(&config.url, true)?;
-        let path = match location {
-            SqliteLocation::Absolute(path) => path,
-            SqliteLocation::Relative(path) => directory.join(path),
-        };
+        let path = resolved_sqlite_path(config, directory)?;
         if !path.exists() {
             return Ok(Inspection {
                 kind: config.kind,
@@ -772,12 +819,16 @@ async fn inspect_target(config: &DatabaseConfig, directory: &Path) -> Result<Ins
                 return Err("SQLite database file is not a valid SQLite database".into());
             }
         }
-        let url = sqlite_url(&path, "ro");
+        let url = sqlite_url(&path, "ro")?;
         let mut connection = bounded_connect(&url).await?;
         let result = read_inspection(&mut connection, config.kind, target_id).await;
         let close = connection.close().await;
         return match (result, close) {
-            (Ok(inspection), Ok(())) => Ok(inspection),
+            (Ok(inspection), Ok(())) => {
+                #[cfg(unix)]
+                guard_sqlite_path(&path, Some(&inspection))?;
+                Ok(inspection)
+            }
             (Ok(_), Err(_)) => Err("database connection could not be closed".into()),
             (Err(message), _) => Err(message),
         };
@@ -850,14 +901,7 @@ async fn read_inspection_bounded(
         .iter()
         .filter(|table| !BOOKKEEPING_TABLES.contains(&table.as_str()))
         .count();
-    if !tables.is_empty() && app_tables == 0 {
-        return Err("target database contains an incomplete Sepia schema".into());
-    }
-    if tables.iter().any(|table| table == "_sqlx_migrations") {
-        check_migrations(connection, kind, app_tables).await?;
-    } else if app_tables > 0 {
-        return Err("target database schema is not compatible with this Sepia version".into());
-    }
+    check_migrations(connection, kind, &tables).await?;
 
     let marker_table_exists = tables.iter().any(|table| table == "keystore_metadata");
     let marker = if marker_table_exists {
@@ -894,7 +938,7 @@ async fn read_inspection_bounded(
     Ok(Inspection {
         kind,
         target_id,
-        empty: tables.is_empty(),
+        empty: app_tables == 0,
         app_tables,
         marker_table_exists,
         marker_present: marker.is_some(),
@@ -903,7 +947,7 @@ async fn read_inspection_bounded(
     })
 }
 
-async fn fetch_tables(
+pub(crate) async fn fetch_tables(
     connection: &mut AnyConnection,
     kind: DatabaseKind,
 ) -> Result<Vec<String>, String> {
@@ -930,11 +974,27 @@ async fn fetch_tables(
         .collect()
 }
 
-async fn check_migrations(
+pub(crate) async fn check_migrations(
     connection: &mut AnyConnection,
     kind: DatabaseKind,
-    app_tables: usize,
+    tables: &[String],
 ) -> Result<(), String> {
+    if tables.is_empty() {
+        if kind == DatabaseKind::MySql {
+            mysql::preflight(connection, 0, tables).await?;
+        }
+        return Ok(());
+    }
+    let has_app = tables
+        .iter()
+        .any(|t| !BOOKKEEPING_TABLES.contains(&t.as_str()));
+    let has_migrations = tables.iter().any(|t| t == "_sqlx_migrations");
+    if !has_app && (kind != DatabaseKind::MySql || !has_migrations) {
+        return Err("target database contains an incomplete Sepia schema".into());
+    }
+    if !has_migrations {
+        return Err("target database schema is not compatible with this Sepia version".into());
+    }
     let statement = match kind {
         DatabaseKind::Sqlite => {
             "SELECT version, CASE WHEN success THEN 1 ELSE 0 END AS success, hex(checksum) AS checksum FROM _sqlx_migrations ORDER BY version"
@@ -950,10 +1010,11 @@ async fn check_migrations(
         .fetch_all(&mut *connection)
         .await
         .map_err(|_| "database migration metadata query failed".to_string())?;
-    if rows.is_empty() && app_tables > 0 {
+    if rows.is_empty() && has_app {
         return Err("target database schema is not compatible with this Sepia version".into());
     }
     let migrator = migrator(kind);
+    let mut last = 0;
     for row in &rows {
         let row = crate::database::normalize_row(row.clone(), kind)
             .map_err(|_| "database migration metadata is invalid".to_string())?;
@@ -966,6 +1027,14 @@ async fn check_migrations(
         let checksum = row
             .try_get::<String, _>("checksum")
             .map_err(|_| "database migration checksum is invalid".to_string())?;
+        if kind == DatabaseKind::MySql {
+            if success != 1 {
+                return Err(mysql::failure(version, last, "dirty"));
+            }
+            if version != last + 1 {
+                return Err(mysql::failure(version, last, "history"));
+            }
+        }
         let migration = migrator
             .migrations
             .iter()
@@ -975,8 +1044,20 @@ async fn check_migrations(
             return Err("target database has a failed migration".into());
         }
         if checksum.to_ascii_lowercase() != hex::encode(migration.checksum.as_ref()) {
+            if kind == DatabaseKind::MySql {
+                return Err(mysql::failure(version, last, "checksum"));
+            }
             return Err("target database migrations do not match this Sepia version".into());
         }
+        last = version;
+    }
+    // A previous bootstrap may have created only the history table. Never
+    // treat a failed record or a successful version without its schema as empty.
+    if !has_app && (tables.len() != 1 || !rows.is_empty()) {
+        return Err("target database contains an incomplete Sepia schema".into());
+    }
+    if kind == DatabaseKind::MySql {
+        mysql::preflight(connection, last, tables).await?;
     }
     Ok(())
 }
@@ -994,10 +1075,6 @@ async fn check_privileges(
     kind: DatabaseKind,
     app_tables: usize,
 ) -> Result<(), String> {
-    let mut required: Vec<&str> = vec!["CREATE"];
-    if app_tables > 0 {
-        required.extend(["SELECT", "INSERT", "UPDATE", "DELETE"]);
-    }
     match kind {
         DatabaseKind::Sqlite => Ok(()),
         DatabaseKind::Postgres => {
@@ -1046,41 +1123,7 @@ async fn check_privileges(
                 ))
             }
         }
-        DatabaseKind::MySql => {
-            let rows = sqlx::query(
-                "SELECT PRIVILEGE_TYPE AS privilege_type FROM information_schema.USER_PRIVILEGES \
-                   WHERE GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1))) \
-                 UNION \
-                 SELECT PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES \
-                   WHERE TABLE_SCHEMA = DATABASE() AND GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1))) \
-                 UNION \
-                 SELECT PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES \
-                   WHERE TABLE_SCHEMA = DATABASE() AND GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))",
-            )
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(|_| "database privilege metadata could not be read".to_string())?;
-            let mut granted = HashSet::new();
-            for row in rows {
-                if let Ok(privilege) = row.try_get::<String, _>("privilege_type") {
-                    granted.insert(privilege.to_ascii_uppercase());
-                }
-            }
-            let all = granted.contains("ALL PRIVILEGES") || granted.contains("ALL");
-            let missing: Vec<&str> = required
-                .iter()
-                .copied()
-                .filter(|privilege| !all && !granted.contains(*privilege))
-                .collect();
-            if missing.is_empty() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "database account lacks required privileges: {}",
-                    missing.join(", ")
-                ))
-            }
-        }
+        DatabaseKind::MySql => mysql::check_privileges(connection, app_tables).await,
     }
 }
 
@@ -1143,23 +1186,34 @@ async fn release_temporary_lock(
 }
 
 /// Advisory lock held outside `Store::connect_url`, so a switch can prove the
-/// target is unused before running migrations. Dropping the guard stops the
-/// keepalive and closes the session, releasing the lock.
-pub struct DatabaseLock {
-    task: tokio::task::JoinHandle<()>,
-    lost: tokio::sync::watch::Receiver<bool>,
+/// target is unused before running migrations and recovering interrupted jobs.
+pub struct DatabaseLock(LockKind);
+
+enum LockKind {
+    Sqlite {
+        _file: std::fs::File,
+    },
+    Remote {
+        task: tokio::task::JoinHandle<()>,
+        lost: tokio::sync::watch::Receiver<bool>,
+    },
 }
 
 impl Drop for DatabaseLock {
     fn drop(&mut self) {
-        self.task.abort();
+        if let LockKind::Remote { task, .. } = &self.0 {
+            task.abort();
+        }
     }
 }
 
 impl DatabaseLock {
     pub async fn wait_lost(&mut self) {
-        while !*self.lost.borrow_and_update() {
-            if self.lost.changed().await.is_err() {
+        let LockKind::Remote { lost, .. } = &mut self.0 else {
+            return std::future::pending().await;
+        };
+        while !*lost.borrow_and_update() {
+            if lost.changed().await.is_err() {
                 break;
             }
         }
@@ -1167,21 +1221,47 @@ impl DatabaseLock {
 }
 
 pub async fn acquire_migration_lock_raw(config: &DatabaseConfig) -> Result<DatabaseLock, String> {
-    acquire_lock_raw(config, false)
+    acquire_lock_raw(config, None)
         .await?
         .ok_or_else(|| "migration requires a remote target".into())
 }
 
 pub async fn acquire_instance_lock_raw(
     config: &DatabaseConfig,
-    _directory: &Path,
+    directory: &Path,
 ) -> Result<Option<DatabaseLock>, String> {
-    acquire_lock_raw(config, true).await
+    acquire_lock_raw(config, Some(directory)).await
+}
+
+fn sqlite_instance_lock(config: &DatabaseConfig, directory: &Path) -> Result<DatabaseLock, String> {
+    ensure_preflight_sqlite_target(directory, config)?;
+    let path = resolved_sqlite_path(config, directory)?;
+    // Resolve aliases to the same database. Keep a stable sidecar inode even
+    // after unlock so concurrent openers cannot end up locking different files.
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => path,
+        Err(_) => return Err("SQLite database path could not be resolved".into()),
+    };
+    let mut name = path.into_os_string();
+    name.push(".sepia.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
+        .map_err(|_| "SQLite instance lock could not be opened".to_string())?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => "another gateway is already using the target database",
+        std::fs::TryLockError::Error(_) => "SQLite instance lock could not be acquired",
+    })?;
+    Ok(DatabaseLock(LockKind::Sqlite { _file: file }))
 }
 
 async fn acquire_lock_raw(
     config: &DatabaseConfig,
-    stop_serving_gateway: bool,
+    gateway_directory: Option<&Path>,
 ) -> Result<Option<DatabaseLock>, String> {
     validate_basic_url(&config.url)?;
     let parsed = DatabaseKind::from_url(&config.url)?;
@@ -1189,8 +1269,11 @@ async fn acquire_lock_raw(
         return Err("database URL scheme does not match the selected backend".into());
     }
     if config.kind == DatabaseKind::Sqlite {
-        return Ok(None);
+        return gateway_directory
+            .map(|directory| sqlite_instance_lock(config, directory))
+            .transpose();
     }
+    let stop_serving_gateway = gateway_directory.is_some();
     install_drivers();
     let mut connection = bounded_connect(&config.url).await?;
     acquire_temporary_lock(&mut connection, config.kind).await?;
@@ -1223,7 +1306,7 @@ async fn acquire_lock_raw(
             }
         }
     });
-    Ok(Some(DatabaseLock { task, lost }))
+    Ok(Some(DatabaseLock(LockKind::Remote { task, lost })))
 }
 
 fn probe_data_directory(directory: &Path) -> Result<(), String> {
@@ -1606,6 +1689,9 @@ pub fn sanitize_message(message: &str) -> String {
 /// the host or the password. An error of a kind not listed here stays the
 /// generic failure.
 pub fn sanitize_error(error: &str) -> String {
+    if let Some(message) = mysql::diagnostic(error) {
+        return message;
+    }
     let lower = error.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
         "database connection timed out".into()

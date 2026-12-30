@@ -22,6 +22,7 @@ struct Cached {
     value: Option<Value>,
     at: Instant,
     refreshing: bool,
+    invalidated: bool,
 }
 
 /// Owns the refresh claim across the await, including cancellation and unwinding.
@@ -106,6 +107,7 @@ impl AllTimeCache {
                         value: None,
                         at: Instant::now(),
                         refreshing: true,
+                        invalidated: false,
                     },
                 );
                 true
@@ -113,14 +115,29 @@ impl AllTimeCache {
         }
     }
 
+    /// Discard cached aggregates and any pre-clear computation still running.
+    /// Retain the claim until its owner releases it.
+    pub(crate) fn invalidate(&self) {
+        self.inner.lock().unwrap().retain(|_, entry| {
+            entry.value = None;
+            entry.invalidated = true;
+            entry.refreshing
+        });
+    }
+
     pub fn store(&self, key: &str, value: Value) {
         let mut entries = self.inner.lock().unwrap();
+        if entries.get(key).is_some_and(|entry| entry.invalidated) {
+            entries.remove(key);
+            return;
+        }
         entries.insert(
             key.to_string(),
             Cached {
                 value: Some(value),
                 at: Instant::now(),
                 refreshing: false,
+                invalidated: false,
             },
         );
     }
@@ -145,6 +162,18 @@ mod tests {
 
     fn cache(ttl: Duration) -> AllTimeCache {
         AllTimeCache::shared(ttl)
+    }
+
+    #[test]
+    fn a_clear_discards_cached_and_in_progress_aggregates() {
+        let cache = AllTimeCache::default();
+        cache.store("all", json!(1));
+        let pending = cache.try_refresh("scoped").unwrap();
+        cache.invalidate();
+        pending.store(json!(1));
+        assert!(cache.stale("all").is_none());
+        assert!(cache.stale("scoped").is_none());
+        assert!(cache.begin_refresh("scoped"));
     }
 
     #[test]

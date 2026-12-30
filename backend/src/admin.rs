@@ -4140,11 +4140,13 @@ async fn client_key_enabled(
 async fn clear_requests(State(state): State<AppState>) -> Response {
     // The rows go in batches off this request; a second call while the clear
     // runs returns the running job.
-    let job = crate::request_clear::start_clear(&state);
-    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+    match crate::request_clear::start_clear(&state).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job.snapshot())).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 
-/// `GET /api/v1/requests/clear`: the newest clear job of this process,
+/// `GET /api/v1/requests/clear`: the newest clear job in this database,
 /// `null` before any. Administrator-only like the DELETE it follows.
 async fn request_clear_job(
     State(state): State<AppState>,

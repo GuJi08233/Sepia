@@ -85,7 +85,7 @@ pub struct AppState {
     /// The manual replica sync job started in this process; the console
     /// follows its phases while the sync runs off the request.
     pub site_sync_jobs: crate::site_sync::SiteSyncJobs,
-    /// The clear-request-history job started in this process; the console
+    /// The last clear-request-history job in this database; the console
     /// follows the deleted row count while the clear runs off the request.
     pub request_clear_jobs: crate::request_clear::RequestClearJobs,
     /// The plugin installation started last in this process; the console
@@ -181,7 +181,9 @@ impl AppState {
             metadata_sync_jobs: Default::default(),
             proxy_refresh_jobs: Default::default(),
             site_sync_jobs: Default::default(),
-            request_clear_jobs: Default::default(),
+            request_clear_jobs: crate::request_clear::RequestClearJobs::recover(&store)
+                .await
+                .unwrap(),
             plugin_install_jobs: Default::default(),
             backup_import_jobs: Default::default(),
         }

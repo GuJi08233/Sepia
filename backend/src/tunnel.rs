@@ -232,7 +232,7 @@ impl TunnelSupervisor {
         }
         // Build the desired config: one socks inlet + one outbound per node,
         // each inlet bound to its own outbound by an explicit route rule.
-        let mut nodes: Vec<(i64, Value, i64)> = Vec::new();
+        let mut nodes = Vec::new();
         for entry in &desired {
             let Some(spec) = (match entry.tunnel_spec(keys) {
                 Ok(spec) => spec,
@@ -243,28 +243,24 @@ impl TunnelSupervisor {
             }) else {
                 continue;
             };
-            let port = match entry.local_port {
-                Some(port) => port,
-                None => match store.ensure_tunnel_port(entry.id).await {
-                    Ok(port) => port,
-                    Err(message) => {
-                        eprintln!("tunnel entry {} port: {message}", entry.id);
-                        continue;
-                    }
-                },
-            };
-            nodes.push((entry.id, spec, port));
+            nodes.push((entry.id, spec, entry.local_port));
         }
         if nodes.is_empty() {
             self.enter_idle(proxies, data_directory).await;
             return;
         }
-        let mut config = build_config(&nodes);
-        let mut ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-        let mut fingerprint = {
+        let mut ports: Vec<_> = nodes
+            .iter()
+            .filter_map(|(id, _, port)| port.map(|p| (*id, p)))
+            .collect();
+        let fingerprint = |config: &Value| {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(config.to_string().as_bytes()))
         };
+        // Missing inlets require a restart. Allocate them only after the old
+        // child has exited, together with all the existing inlets.
+        let desired_fingerprint =
+            (ports.len() == nodes.len()).then(|| fingerprint(&build_config(&nodes)));
         // Resolve the binary (download on first use when no path is configured).
         let binary = match self.resolve_binary(&configured_path, data_directory).await {
             Ok(binary) => binary,
@@ -295,7 +291,7 @@ impl TunnelSupervisor {
         let needs_restart = {
             let inner = self.inner.lock().unwrap();
             inner.child.is_none()
-                || inner.running_fingerprint != fingerprint
+                || desired_fingerprint.as_ref() != Some(&inner.running_fingerprint)
                 || inner.running_binary != binary.display().to_string()
         };
         if needs_restart {
@@ -311,25 +307,24 @@ impl TunnelSupervisor {
                 self.set_status("error", "sing-box is still stopping; will retry");
                 return;
             }
-            let mut reservations = Vec::with_capacity(nodes.len());
-            for (id, _, port) in &mut nodes {
-                match store.reserve_tunnel_port(*id).await {
-                    Ok((reserved_port, listener)) => {
-                        *port = reserved_port;
-                        reservations.push(listener);
-                    }
-                    Err(message) => {
-                        self.set_status("error", &message);
-                        return;
-                    }
+            let ids: Vec<_> = nodes.iter().map(|node| node.0).collect();
+            let reservations = match store.reserve_tunnel_ports(&ids).await {
+                Ok(reservations) => reservations,
+                Err(message) => {
+                    self.set_status("error", &message);
+                    return;
                 }
-            }
-            config = build_config(&nodes);
-            ports = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-            fingerprint = {
-                use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(config.to_string().as_bytes()))
             };
+            ports.clear();
+            for ((id, _, port), (reserved_id, reserved_port, _)) in
+                nodes.iter_mut().zip(&reservations)
+            {
+                debug_assert_eq!(*id, *reserved_id);
+                *port = Some(*reserved_port);
+                ports.push((*id, *reserved_port));
+            }
+            let config = build_config(&nodes);
+            let fingerprint = fingerprint(&config);
             let config_path = sing_box_directory(data_directory).join("config.json");
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
@@ -625,7 +620,7 @@ impl TunnelSupervisor {
 /// through the FIRST outbound, so per-inlet rules are mandatory for the pool's
 /// round-robin to actually switch nodes. `route.final` falls back to the first
 /// node for any inlet without a matching rule.
-fn build_config(nodes: &[(i64, Value, i64)]) -> Value {
+fn build_config(nodes: &[(i64, Value, impl serde::Serialize)]) -> Value {
     let mut inbounds = Vec::new();
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
@@ -1267,8 +1262,21 @@ mod tests {
         let path = config_with_failing_temp(&sing_box_directory(directory.path()));
         let supervisor = shared();
         let proxies = crate::proxy::ProxyRuntime::shared();
-        supervisor
-            .reconcile(&store, &keys, &proxies, directory.path())
+        store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE proxy_entries SET local_port = NULL")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        crate::proxy::PORT_READS
+            .scope(std::cell::Cell::new(0), async {
+                supervisor
+                    .reconcile(&store, &keys, &proxies, directory.path())
+                    .await;
+                assert_eq!(crate::proxy::PORT_READS.with(|reads| reads.get()), 1);
+            })
             .await;
 
         {
