@@ -85,12 +85,21 @@ for (const [reason, sequence] of [
 }
 
 test('a failed install alone shows the failure and previous-version explanation', async t => {
-  const { calls, alert, first } = await install(t, [{ ...job, phase: 'failed' }])
+  const { calls, alert, first } = await install(t, [{ ...job, phase: 'failed', stored: false }])
   await tick(t, 1500)
   assert.equal(alert(), 'pluginInstallFailed pluginInstallPreviousKept')
   assert.equal(first('DialogActions').disabled, false)
   assert.deepEqual(calls.notices, [])
   assert.deepEqual(calls.lists, [])
+})
+
+test('a legacy failed install without stored refreshes the plugins list', async t => {
+  const { calls, alert, first } = await install(t, [{ ...job, phase: 'failed' }])
+  await tick(t, 1500)
+  assert.equal(alert(), 'pluginInstallFailed pluginInstallPreviousKept')
+  assert.equal(first('DialogActions').disabled, false)
+  assert.deepEqual(calls.notices, [])
+  assert.deepEqual(calls.lists, [[undefined, ['plugins']]])
 })
 
 test('a confirmed install with stale list still closes the upload form', async t => {

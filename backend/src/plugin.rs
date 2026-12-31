@@ -9,6 +9,8 @@
 //! is capped. No WASI is provided, so outbound network only flows through the
 //! audited host http capability. Reverse sessions are owned by the host.
 
+use crate::plugin_budget::{InvocationBudget, PluginBudgets};
+use crate::plugin_migration::MigrationKv;
 use crate::{KeyStore, Store, store::PluginRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1889,7 +1891,8 @@ static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyL
         .name("plugin-logs".into())
         .spawn(move || {
             while let Some(line) = receiver.blocking_recv() {
-                let _ = writeln!(std::io::stderr(), "{line}");
+                // InvocationBudget::log already includes the newline in the byte count.
+                let _ = std::io::stderr().write_all(line.as_bytes());
             }
         });
     sender
@@ -1897,6 +1900,7 @@ static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyL
 
 pub struct PluginRuntime {
     engine: Engine,
+    budgets: Arc<PluginBudgets>,
     logs: mpsc::Sender<String>,
     modules: HashMap<String, Module>,
     pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
@@ -1910,6 +1914,7 @@ impl PluginRuntime {
         let engine = Engine::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
             engine,
+            budgets: Arc::default(),
             logs: PLUGIN_LOGS.clone(),
             modules: HashMap::new(),
             sessions: HashMap::new(),
@@ -1997,10 +2002,41 @@ impl PluginRuntime {
     ) -> Result<Value, String> {
         let module = Module::new(&self.engine, wasm).map_err(|e| e.to_string())?;
         self.invoke_using_module(
-            store, keys, http, record, module, event, payload, admin, None, None,
+            store, keys, http, record, module, event, payload, admin, None, None, None,
         )
         .await
+        .map(|(result, _)| result)
     }
+
+    /// Only the installer can request a staged invocation. An event name
+    /// supplied to a normal hook cannot change its KV semantics.
+    pub(crate) async fn invoke_migration(
+        &self,
+        store: &Store,
+        keys: &KeyStore,
+        http: &reqwest::Client,
+        record: &PluginRecord,
+        previous_version: &str,
+    ) -> Result<Box<MigrationKv>, String> {
+        let module = Module::new(&self.engine, &record.wasm).map_err(|e| e.to_string())?;
+        let (_, migration) = self
+            .invoke_using_module(
+                store,
+                keys,
+                http,
+                record,
+                module,
+                "plugin.migrate",
+                json!({"from_version": previous_version}),
+                None,
+                None,
+                None,
+                Some(Box::new(MigrationKv::new(&record.id))),
+            )
+            .await?;
+        migration.ok_or_else(|| "missing plugin migration state".into())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_tracked(
         &self,
@@ -2030,8 +2066,10 @@ impl PluginRuntime {
             admin,
             connect_fault,
             proxy_health,
+            None,
         )
         .await
+        .map(|(result, _)| result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2047,7 +2085,8 @@ impl PluginRuntime {
         admin: Option<AdminContext>,
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
-    ) -> Result<Value, String> {
+        migration: Option<Box<MigrationKv>>,
+    ) -> Result<(Value, Option<Box<MigrationKv>>), String> {
         let timeout_ms = record.manifest.timeout_ms;
         let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
         let manifest = record.manifest.clone();
@@ -2074,6 +2113,10 @@ impl PluginRuntime {
             plugin_id,
             manifest,
             input: input_bytes,
+            effects: InvocationEffects {
+                budget: InvocationBudget::new(self.budgets.clone()),
+                migration,
+            },
             logs: self.logs.clone(),
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
@@ -2083,7 +2126,7 @@ impl PluginRuntime {
         };
         let engine = self.engine.clone();
         deadline.check()?;
-        let mut worker = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut worker = tokio::task::spawn_blocking(move || -> Result<_, String> {
             deadline.check()?;
             let mut wasm_store = WasmStore::new(&engine, host);
             wasm_store.limiter(|state| &mut state.limits);
@@ -2145,7 +2188,11 @@ impl PluginRuntime {
             let value: Value =
                 serde_json::from_slice(slice).map_err(|e| format!("plugin output json: {e}"))?;
             deadline.check()?;
-            Ok(value)
+            let mut migration = wasm_store.data_mut().effects.migration.take();
+            if let Some(error) = migration.as_mut().and_then(|kv| kv.failure.take()) {
+                return Err(error);
+            }
+            Ok((value, migration))
         });
         match deadline.wait(&mut worker).await {
             Ok(joined) => joined.map_err(|e| e.to_string())?,
@@ -2200,6 +2247,19 @@ fn write_input(
     Ok(ptr)
 }
 
+struct InvocationEffects {
+    budget: InvocationBudget,
+    migration: Option<Box<MigrationKv>>,
+}
+
+impl InvocationEffects {
+    fn reject(&mut self, error: &str) {
+        if let Some(kv) = &mut self.migration {
+            kv.failure.get_or_insert_with(|| error.to_owned());
+        }
+    }
+}
+
 struct HostState {
     deadline: InvocationDeadline,
     session: Option<Arc<crate::plugin_session::Hub>>,
@@ -2210,6 +2270,7 @@ struct HostState {
     plugin_id: String,
     manifest: Manifest,
     input: Vec<u8>,
+    effects: InvocationEffects,
     logs: mpsc::Sender<String>,
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
@@ -2258,7 +2319,9 @@ impl HostState {
                 .map_err(|e| e.to_string())?
         } else {
             let data_len = memory.data(&*caller).len();
-            (data_len - bytes.len() - 16) as i32
+            data_len
+                .checked_sub(bytes.len() + 16)
+                .ok_or("host response does not fit")? as i32
         };
         let end = ptr as usize + bytes.len();
         let current = memory.data_size(&*caller);
@@ -2288,6 +2351,18 @@ impl HostState {
 fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<i64> {
     let deadline = caller.data().deadline;
     deadline.check().map_err(wasmtime::Error::msg)?;
+    if caller
+        .data()
+        .effects
+        .migration
+        .as_ref()
+        .is_some_and(|kv| kv.failure.is_some())
+    {
+        return Ok(error_response(
+            &mut caller,
+            "plugin migration already failed",
+        ));
+    }
     let request = match HostState::read_guest_string(&mut caller, ptr, len) {
         Ok(text) => text,
         Err(error) => return Ok(error_response(&mut caller, &error)),
@@ -2301,7 +2376,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
         .and_then(Value::as_str)
         .unwrap_or("");
     let payload = request.get("payload").cloned().unwrap_or(json!({}));
-    let state = caller.data();
+    let state = caller.data_mut();
     let store = state.store.clone();
     let keys = state.keys.clone();
     let http = state.http.clone();
@@ -2314,44 +2389,50 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let session_write = state.session_write;
     let admin = state.admin.clone();
     let logs = state.logs.clone();
-    let dispatch = async move {
-        if capability.starts_with("session.") {
-            let hub = session.ok_or("permission session not granted or plugin inactive")?;
-            hub.capability(
-                &store,
-                &keys,
-                &plugin_id,
-                capability,
-                payload,
-                session_write,
-            )
-            .await
-        } else if capability == "admin.request" {
-            host_admin(admin, &manifest, payload).await
-        } else {
-            dispatch_capability(
-                &store,
-                &keys,
-                &http,
-                &plugin_id,
-                &manifest,
-                &logs,
-                capability,
-                payload,
-                connect_fault.as_deref(),
-                proxy_health.as_deref(),
-            )
-            .await
-        }
+    let outcome = {
+        let effects = &mut state.effects;
+        handle
+            .block_on(deadline.wait(async move {
+                if capability.starts_with("session.") {
+                    let hub = session.ok_or("permission session not granted or plugin inactive")?;
+                    hub.capability(
+                        &store,
+                        &keys,
+                        &plugin_id,
+                        capability,
+                        payload,
+                        session_write,
+                    )
+                    .await
+                } else if capability == "admin.request" {
+                    host_admin(admin, &manifest, payload).await
+                } else {
+                    dispatch_capability(
+                        &store,
+                        &keys,
+                        &http,
+                        &plugin_id,
+                        &manifest,
+                        &logs,
+                        capability,
+                        payload,
+                        connect_fault.as_deref(),
+                        proxy_health.as_deref(),
+                        effects,
+                    )
+                    .await
+                }
+            }))
+            .map_err(wasmtime::Error::msg)?
     };
     // An expired budget traps the guest. Ordinary capability errors still
     // travel through the ABI as a response the guest can handle.
-    let outcome = handle
-        .block_on(deadline.wait(dispatch))
-        .map_err(wasmtime::Error::msg)?;
     let response = match outcome {
         Ok(value) => json!({"ok": true, "result": value}),
-        Err(error) => json!({"ok": false, "error": error}),
+        Err(error) => {
+            state.effects.reject(&error);
+            json!({"ok": false, "error": error})
+        }
     };
     let bytes = serde_json::to_vec(&response).unwrap_or_default();
     deadline.check().map_err(wasmtime::Error::msg)?;
@@ -2363,6 +2444,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     Ok(packed)
 }
 fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
+    caller.data_mut().effects.reject(error);
     let bytes = serde_json::to_vec(&json!({"ok": false, "error": error})).unwrap_or_default();
     HostState::write_guest_bytes(caller, &bytes).unwrap_or(0)
 }
@@ -2382,6 +2464,7 @@ async fn dispatch_capability(
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
     proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
+    effects: &mut InvocationEffects,
 ) -> Result<Value, String> {
     let required = match capability {
         "kv.get" | "kv.set" | "kv.delete" | "kv.keys" => "kv",
@@ -2402,7 +2485,13 @@ async fn dispatch_capability(
         return Err("reserved session credential".into());
     }
     match capability {
-        "kv.get" => Ok(json!({ "value": store.plugin_kv_get(plugin_id, &key).await? })),
+        "kv.get" => {
+            let value = match &mut effects.migration {
+                Some(kv) => kv.get(store, &key).await?,
+                None => store.plugin_kv_get(plugin_id, &key).await?,
+            };
+            Ok(json!({ "value": value }))
+        }
         "kv.set" => {
             // Store the value verbatim: strings raw (matching kv.get, which
             // returns a raw string), non-strings as compact JSON. Using
@@ -2413,14 +2502,25 @@ async fn dispatch_capability(
                 Some(other) => other.to_string(),
                 None => String::new(),
             };
-            store.plugin_kv_set(plugin_id, &key, &value).await?;
+            effects.budget.kv_write(plugin_id, &key, Some(&value))?;
+            match &mut effects.migration {
+                Some(kv) => kv.stage(store, key, Some(value)).await?,
+                None => store.plugin_kv_set(plugin_id, &key, &value).await?,
+            }
             Ok(json!({}))
         }
         "kv.delete" => {
-            store.plugin_kv_delete(plugin_id, &key).await?;
+            effects.budget.kv_write(plugin_id, &key, None)?;
+            match &mut effects.migration {
+                Some(kv) => kv.stage(store, key, None).await?,
+                None => store.plugin_kv_delete(plugin_id, &key).await?,
+            }
             Ok(json!({}))
         }
-        "kv.keys" => Ok(json!({ "keys": store.plugin_kv_keys(plugin_id).await? })),
+        "kv.keys" => match &mut effects.migration {
+            Some(kv) => Ok(json!({ "keys": kv.keys(store).await? })),
+            None => Ok(json!({ "keys": store.plugin_kv_keys(plugin_id).await? })),
+        },
         "secret.get" => {
             let value = match store.plugin_secret_get(plugin_id, &key).await? {
                 Some((nonce, ciphertext)) => Some(keys.decrypt(&nonce, &ciphertext)?.to_string()),
@@ -2444,12 +2544,12 @@ async fn dispatch_capability(
             Ok(json!({}))
         }
         "log.write" => {
-            // Best effort: drop new lines on saturation without waiting or
-            // allocating another copy of the guest message.
-            if let Ok(slot) = logs.try_reserve() {
-                let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
-                slot.send(format!("[plugin {plugin_id}] {message}"));
-            }
+            let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+            effects.budget.log(plugin_id, message, |line| {
+                if let Ok(slot) = logs.try_reserve() {
+                    slot.send(line.to_owned());
+                }
+            })?;
             Ok(json!({}))
         }
         "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
@@ -3582,6 +3682,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await;
                 tokio::task::spawn_blocking(|| ()).await.unwrap();
@@ -3590,8 +3691,10 @@ mod tests {
             .await;
             let line = receiver.try_recv();
             drop(receiver);
-            assert_eq!(result.unwrap().unwrap(), json!({"ok":true, "result":{}}));
-            assert_eq!(line.unwrap(), format!("[plugin {}] ready", record.id));
+            let (response, migration) = result.unwrap().unwrap();
+            assert!(migration.is_none());
+            assert_eq!(response, json!({"ok":true, "result":{}}));
+            assert_eq!(line.unwrap(), format!("[plugin {}] ready\n", record.id));
         });
     }
 
@@ -3638,7 +3741,7 @@ mod tests {
             let invoke = |module| runtime.invoke_using_module(
                 &store, &keys, &http, &record, module, "http.rpc", Value::Null,
                 Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
-                None, Some(health.clone()),
+                None, Some(health.clone()), None,
             );
             let (entered, started) = tokio::sync::oneshot::channel();
             let (release, held) = tokio::sync::oneshot::channel::<()>();
@@ -3695,12 +3798,15 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         };
         let invalid = calling_guest(&runtime, json!({"capability":"unknown"}));
-        assert_eq!(invoke(invalid).await.unwrap()["ok"], false);
+        let (error, _) = invoke(invalid).await.unwrap();
+        assert_eq!(error["ok"], false);
         let list = calling_guest(&runtime, json!({"capability":"session.list"}));
-        assert_eq!(invoke(list).await.unwrap()["ok"], true);
+        let (response, _) = invoke(list).await.unwrap();
+        assert_eq!(response["ok"], true);
         let revoke = calling_guest(
             &runtime,
             json!({
@@ -4254,6 +4360,63 @@ mod tests {
             installed_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn budgets_survive_reload_and_host_errors_reach_the_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&dir.path().join("budget.db")).await.unwrap();
+        let mut runtime = PluginRuntime::new().unwrap();
+        let shared = runtime.budgets.clone();
+        let mut record = ui_record("index.html", &[]);
+        record.manifest.permissions = vec!["kv".into()];
+        record.manifest.timeout_ms = MAX_TIMEOUT_MS;
+        let request = json!({"capability": "kv.set", "payload": {"key": "a", "value": [1, true]}})
+            .to_string();
+        // Missing keys still cost a write. The 33rd operation must leave "a" intact.
+        let missing = json!({"capability": "kv.delete", "payload": {"key": "missing"}}).to_string();
+        let delete = json!({"capability": "kv.delete", "payload": {"key": "a"}}).to_string();
+        let wasm = wat::parse_str(format!(
+            r#"(module (import "env" "host_call" (func $host (param i32 i32) (result i64)))
+                (memory (export "memory") 1) (data (i32.const 0) {request:?})
+                (data (i32.const 128) {missing:?}) (data (i32.const 256) {delete:?})
+                (func (export "handle") (param i32 i32) (result i64)
+                    i32.const 0 i32.const {} call $host drop
+                    {}
+                    i32.const 256 i32.const {} call $host))"#,
+            request.len(),
+            format!("i32.const 128 i32.const {} call $host drop ", missing.len()).repeat(31),
+            delete.len()
+        ))
+        .unwrap();
+        record.wasm = wasm;
+        store.insert_plugin(&record, false).await.unwrap();
+        runtime.reload(&store).await.unwrap();
+        let output = runtime
+            .invoke_tracked(
+                &store,
+                &KeyStore::testing(),
+                &reqwest::Client::new(),
+                &record,
+                "plugin.migrate",
+                json!({}),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output, json!({"ok": false, "error": "kv_rate_limited"}));
+        assert_eq!(
+            store
+                .plugin_kv_get(&record.id, "a")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("[1,true]")
+        );
+        runtime.reload(&store).await.unwrap();
+        assert!(Arc::ptr_eq(&shared, &runtime.budgets));
     }
 
     #[test]

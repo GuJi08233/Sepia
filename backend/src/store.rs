@@ -3978,51 +3978,125 @@ impl Store {
             .find(|record| record.id == id))
     }
     pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
-        self.insert_plugin_checked(record, replace, None).await
+        self.write_plugin(record, replace, None, None, None).await
     }
+
     pub(crate) async fn reviewed_plugin_is_enabled(
         &self,
         id: &str,
         sha256: &str,
     ) -> Result<bool, String> {
-        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = 1 AND status <> 'uninstalling'")
-            .bind(id)
-            .bind(sha256)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_some())
+        Ok(sqlx::query(
+            "SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = 1 AND status <> 'uninstalling'",
+        )
+        .bind(id)
+        .bind(sha256)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some())
     }
-    pub(crate) async fn insert_plugin_checked(
+
+    #[cfg(test)]
+    pub(crate) async fn commit_plugin_install(
+        &self,
+        record: &PluginRecord,
+        previous: Option<&crate::plugin_migration::PluginRevision>,
+        migration: Option<&crate::plugin_migration::MigrationKv>,
+    ) -> Result<(), String> {
+        self.commit_plugin_install_checked(record, previous, migration, None)
+            .await
+    }
+
+    pub(crate) async fn commit_plugin_install_checked(
+        &self,
+        record: &PluginRecord,
+        previous: Option<&crate::plugin_migration::PluginRevision>,
+        migration: Option<&crate::plugin_migration::MigrationKv>,
+        reviewed_sha256: Option<&str>,
+    ) -> Result<(), String> {
+        if migration.is_some() != (previous.is_some() && record.enabled) {
+            return Err("unexpected plugin migration state".into());
+        }
+        self.write_plugin(
+            record,
+            previous.is_some(),
+            previous,
+            migration,
+            reviewed_sha256,
+        )
+        .await
+    }
+
+    async fn write_plugin(
         &self,
         record: &PluginRecord,
         replace: bool,
+        previous: Option<&crate::plugin_migration::PluginRevision>,
+        migration: Option<&crate::plugin_migration::MigrationKv>,
         reviewed_sha256: Option<&str>,
     ) -> Result<(), String> {
         let manifest = serde_json::to_string(&record.manifest).map_err(|e| e.to_string())?;
         let config = serde_json::to_string(&record.config).map_err(|e| e.to_string())?;
         let ui_bundle = serde_json::to_string(&record.ui_bundle).map_err(|e| e.to_string())?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        // Dropping this transaction rolls back both the KV batch and package
+        // on errors or cancellation. No plugin code executes under this lock.
+        if let Some(previous) = previous {
+            previous
+                .lock_current(&mut tx, self.pool.kind(), record)
+                .await?;
+            if let Some(migration) = migration {
+                migration
+                    .apply(&mut tx, self.pool.kind(), &record.id)
+                    .await?;
+            }
+        }
         if replace {
-            // A concurrent enable during validation must not activate an upgrade
-            // reviewed as disabled. The replacement inherits record.enabled.
-            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
-                .bind(&record.name)
-                .bind(&record.version)
-                .bind(&record.status)
-                .bind(&manifest)
-                .bind(&record.wasm)
-                .bind(&ui_bundle)
-                .bind(&record.sha256)
-                .bind(&record.updated_at)
-                .bind(&record.id)
-                .bind(reviewed_sha256.is_none())
-                .bind(reviewed_sha256.unwrap_or_default())
-                .bind(record.enabled)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
-                return Err("plugin changed during installation, review it again".into());
+            let updated = if let Some(reviewed_sha256) = reviewed_sha256 {
+                // A concurrent enable during validation must not activate an
+                // upgrade reviewed as disabled. The replacement inherits record.enabled.
+                sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND sha256 = ? AND enabled = ? AND status <> 'uninstalling'")
+                    .bind(&record.name)
+                    .bind(&record.version)
+                    .bind(&record.status)
+                    .bind(&manifest)
+                    .bind(&record.wasm)
+                    .bind(&ui_bundle)
+                    .bind(&record.sha256)
+                    .bind(&record.updated_at)
+                    .bind(&record.id)
+                    .bind(reviewed_sha256)
+                    .bind(record.enabled)
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ?")
+                    .bind(&record.name)
+                    .bind(&record.version)
+                    .bind(&record.status)
+                    .bind(&manifest)
+                    .bind(&record.wasm)
+                    .bind(&ui_bundle)
+                    .bind(&record.sha256)
+                    .bind(&record.updated_at)
+                    .bind(&record.id)
+                    .execute(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            if updated.rows_affected() != 1 {
+                return Err(if reviewed_sha256.is_some() {
+                    "plugin changed during installation, review it again"
+                } else {
+                    "plugin replacement failed"
+                }
+                .into());
             }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -4038,11 +4112,11 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.installed_at)
                 .bind(&record.updated_at)
-                .execute(&self.pool)
+                .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().await.map_err(|e| e.to_string())
     }
     // An upgrade can replace the package between the review check and this write.
     pub(crate) async fn enable_reviewed_plugin(
@@ -4113,23 +4187,14 @@ impl Store {
         key: &str,
         value: &str,
     ) -> Result<(), String> {
-        sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES (?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value")
-            .bind(plugin_id)
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
+        crate::plugin_kv::write_one(self, plugin_id, key, Some(value))
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|error| error.to_string())
     }
     pub async fn plugin_kv_delete(&self, plugin_id: &str, key: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")
-            .bind(plugin_id)
-            .bind(key)
-            .execute(&self.pool)
+        crate::plugin_kv::write_one(self, plugin_id, key, None)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|error| error.to_string())
     }
     pub async fn plugin_kv_keys(&self, plugin_id: &str) -> Result<Vec<String>, String> {
         let rows = sqlx::query("SELECT key FROM plugin_kv WHERE plugin_id = ? ORDER BY key")

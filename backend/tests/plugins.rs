@@ -775,7 +775,7 @@ async fn install_runs_as_a_job_with_phases() {
 
 #[tokio::test]
 async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
-    fn migration_package(version: &str, output: &str) -> Vec<u8> {
+    fn migration_package(version: &str, output: &str, requests: &[Value]) -> Vec<u8> {
         let mut manifest = manifest_json();
         manifest["version"] = json!(version);
         manifest.as_object_mut().unwrap().remove("ui");
@@ -784,8 +784,22 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         zip.start_file("manifest.json", options).unwrap();
         zip.write_all(manifest.to_string().as_bytes()).unwrap();
         zip.start_file("plugin.wasm", options).unwrap();
+        let mut data = String::new();
+        let mut calls = String::new();
+        let mut offset = 8192;
+        for request in requests {
+            let text = request.to_string();
+            data.push_str(&format!("(data (i32.const {offset}) {text:?}) "));
+            calls.push_str(&format!(
+                "i32.const {offset} i32.const {} call $host drop ",
+                text.len()
+            ));
+            offset += text.len();
+        }
         let wat = format!(
-            "(module (memory (export \"memory\") 1) (data (i32.const 0) {output:?}) (func (export \"handle\") (param i32 i32) (result i64) i64.const {}))",
+            r#"(module (import "env" "host_call" (func $host (param i32 i32) (result i64)))
+                (memory (export "memory") 1) (data (i32.const 0) {output:?}) {data}
+                (func (export "handle") (param i32 i32) (result i64) {calls} i64.const {}))"#,
             output.len(),
         );
         zip.write_all(&wat::parse_str(wat).unwrap()).unwrap();
@@ -799,20 +813,49 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let old = migration_package("1.0.0", "old-not-json");
+    let first = migration_package("0.9.0", "{}", &[]);
+    install_stored(&client, &base, &cookie, first).await;
+    // A disabled replacement still skips the migration entirely.
+    let old = migration_package(
+        "1.0.0",
+        "old-not-json",
+        &[json!({"capability":"kv.set", "payload":{"key":"skipped","value":"old"}})],
+    );
     install_stored(&client, &base, &cookie, old).await;
+    assert!(store.plugin_kv_keys("echo").await.unwrap().is_empty());
     store
         .set_plugin_enabled("echo", true, "enabled")
         .await
         .unwrap();
     state.plugins.write().await.reload(&store).await.unwrap();
-    let upgraded = install(&client, &base, &cookie, migration_package("2.0.0", "{}")).await;
+    store
+        .plugin_kv_set("echo", "obsolete", "old")
+        .await
+        .unwrap();
+    let set = |key: &str, value: &str| json!({"capability":"kv.set", "payload":{"key":key,"value":value}});
+    let delete = |key: &str| json!({"capability":"kv.delete", "payload":{"key":key}});
+    let upgraded = install(
+        &client,
+        &base,
+        &cookie,
+        migration_package("2.0.0", "{}", &[set("retained", "v2"), delete("obsolete")]),
+    )
+    .await;
     assert_eq!(upgraded.status, 202, "{upgraded:?}");
     assert_eq!(upgraded.job["phase"], "done", "{upgraded:?}");
     assert_eq!(upgraded.job["from_version"], "1.0.0");
     assert_eq!(
         store.plugin("echo").await.unwrap().unwrap().version,
         "2.0.0"
+    );
+    assert_eq!(store.plugin_kv_keys("echo").await.unwrap(), ["retained"]);
+    assert_eq!(
+        store
+            .plugin_kv_get("echo", "retained")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("v2")
     );
     // The new module's migration fails inside the job: the record is stored
     // only after the migration succeeded, so the job ends failed and the
@@ -821,7 +864,11 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         &client,
         &base,
         &cookie,
-        migration_package("3.0.0", "invalid-json"),
+        migration_package(
+            "3.0.0",
+            "invalid-json",
+            &[set("new", "v3"), delete("retained")],
+        ),
     )
     .await;
     assert_eq!(failed.status, 202, "{failed:?}");
@@ -832,6 +879,33 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
             .as_str()
             .is_some_and(|error| error.starts_with("plugin migration failed")),
         "{failed:?}"
+    );
+    assert_eq!(store.plugin_kv_keys("echo").await.unwrap(), ["retained"]);
+    // The guest drops every host response and returns valid JSON. A denied
+    // write must still invalidate all earlier edits and the replacement.
+    let refused = install(
+        &client,
+        &base,
+        &cookie,
+        migration_package(
+            "3.0.0",
+            "{}",
+            &[delete("retained"), set(&"x".repeat(256), "v3")],
+        ),
+    )
+    .await;
+    assert_eq!(refused.job["phase"], "failed");
+    assert_eq!(
+        refused.job["error"],
+        "plugin migration failed: kv_key_too_large"
+    );
+    assert_eq!(
+        store
+            .plugin_kv_get("echo", "retained")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("v2")
     );
     let retained = store.plugin("echo").await.unwrap().unwrap();
     assert_eq!(retained.version, "2.0.0");

@@ -104,7 +104,11 @@ pub fn host(capability: &str, payload: json::Value) -> Result<json::Value, Strin
     let out_len = (packed & 0xffff_ffff) as usize;
     let response = unsafe { slice::from_raw_parts(out_ptr as *const u8, out_len) };
     let value = json::parse(response).map_err(|_| String::from("host response"))?;
-    if value.get("ok").and_then(json::Value::as_bool).unwrap_or(false) {
+    if value
+        .get("ok")
+        .and_then(json::Value::as_bool)
+        .unwrap_or(false)
+    {
         Ok(value.get("result").cloned().unwrap_or(json::Value::Null))
     } else {
         // Surface the host's real error (e.g. "origin … not in http_origins")
@@ -121,19 +125,26 @@ pub fn kv_get(key: &str) -> Option<Vec<u8>> {
     let mut p = json::Value::object();
     p.insert("key", json::Value::str(key));
     let r = host("kv.get", p).ok()?;
-    r.get("value").and_then(json::Value::as_str).map(|s| s.as_bytes().to_vec())
+    r.get("value")
+        .and_then(json::Value::as_str)
+        .map(|s| s.as_bytes().to_vec())
 }
 pub fn kv_set(key: &str, value: &str) {
+    let _ = try_kv_set(key, value);
+}
+pub fn try_kv_set(key: &str, value: &str) -> Result<(), String> {
     let mut p = json::Value::object();
     p.insert("key", json::Value::str(key));
     p.insert("value", json::Value::str(value));
-    let _ = host("kv.set", p);
+    host("kv.set", p).map(|_| ())
 }
 pub fn secret_get(key: &str) -> Option<Vec<u8>> {
     let mut p = json::Value::object();
     p.insert("key", json::Value::str(key));
     let r = host("secret.get", p).ok()?;
-    r.get("value").and_then(json::Value::as_str).map(|s| s.as_bytes().to_vec())
+    r.get("value")
+        .and_then(json::Value::as_str)
+        .map(|s| s.as_bytes().to_vec())
 }
 pub fn secret_set(key: &str, value: &str) {
     let mut p = json::Value::object();
@@ -151,9 +162,12 @@ pub fn http(url: &str, method: &str, body: Option<&str>) -> Result<json::Value, 
     host("http.request", p)
 }
 pub fn log(message: &str) {
+    let _ = try_log(message);
+}
+pub fn try_log(message: &str) -> Result<(), String> {
     let mut p = json::Value::object();
     p.insert("message", json::Value::str(message));
-    let _ = host("log.write", p);
+    host("log.write", p).map(|_| ())
 }
 
 /// Minimal JSON value/parser/serializer sufficient for the plugin ABI.

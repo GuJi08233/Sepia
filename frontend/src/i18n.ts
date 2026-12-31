@@ -816,6 +816,8 @@ export const translations = {
   pluginInstalledRefreshFailed: ['Plugin installed, but the list could not be updated. Refresh the page.', '插件已安装，但列表更新失败。请刷新页面。', 'プラグインをインストールしましたが、一覧を更新できませんでした。ページを再読み込みしてください。'],
   pluginInstallStatusUnknown: ['Could not confirm this installation. Check the plugin list.', '无法确认本次安装结果，请查看插件列表。', '今回のインストール結果を確認できません。プラグイン一覧をご確認ください。'],
   pluginInstallFailed: ['Plugin installation failed: {message}', '插件安装失败：{message}', 'プラグインのインストールに失敗しました：{message}'],
+  pluginInstallReloadFailed: ['Plugin saved, but the runtime failed to reload. {message}', '插件已保存，但运行时重载失败。{message}', 'プラグインは保存されましたが、ランタイムの再読み込みに失敗しました。{message}'],
+  pluginListRefreshFailed: ['Could not refresh the plugin list. {message}', '插件列表刷新失败。{message}', 'プラグイン一覧を更新できませんでした。{message}'],
   pluginInstallPreviousKept: ['The installed version is unchanged.', '已安装的版本保持不变。', 'インストール済みのバージョンは変更されません。'],
   pluginInstallBusy: ['An installation of this plugin is already running. Wait for it to finish and try again.', '该插件的安装正在进行中，请等待完成后再试。', 'このプラグインのインストールはすでに実行中です。完了後にもう一度お試しください。'],
   manifestDownloaded: ['Plugin manifest example downloaded', '插件清单示例已下载', 'プラグインマニフェスト例をダウンロードしました'],

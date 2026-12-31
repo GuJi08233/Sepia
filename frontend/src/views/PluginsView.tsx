@@ -13,7 +13,7 @@ import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { ApiError, api, mapPluginPreview, type ApiPluginPreview } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
-import { nextInstallPoll, type InstallJob } from '../plugin-install'
+import { nextInstallPoll, reportInstallReloadFailure, type InstallJob } from '../plugin-install'
 import { createTaskStatusReader } from '../task-status'
 import { pluginRpcPath } from '../plugin-rpc'
 import { createPluginEditors, type PluginEditor } from '../plugin-editor'
@@ -42,6 +42,7 @@ function parseInstallJob(raw: unknown): InstallJob | null {
     pluginId: typeof job.plugin_id === 'string' ? job.plugin_id : '',
     startedAt: typeof job.started_at === 'string' ? job.started_at : '',
     phase: job.phase,
+    stored: typeof job.stored === 'boolean' ? job.stored : undefined,
     error: typeof job.error === 'string' ? job.error : '',
   }
 }
@@ -359,10 +360,15 @@ export function PluginsView() {
         return
       }
       if (job?.phase === 'failed') {
+        if (job.stored) {
+          void reportInstallReloadFailure(job.error, { t, notify, setInstallFailure, refresh })
+          return
+        }
         // An accepted upgrade can still fail if the installed state changes during validation.
         const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
         if (current) await requireNewPreview(message)
         else setInstallFailure(message)
+        if (job.stored === undefined) await refresh(undefined, ['plugins'])
         return
       }
       let message: TranslationKey = current ? 'pluginUpgraded' : 'pluginInstalled'

@@ -415,6 +415,194 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
     }
 }
 
+async fn migration_key_equivalence(state: &AppState, kind: DatabaseKind, mut manifest: Manifest) {
+    let id = manifest.id.clone();
+    let old_version = manifest.version.clone();
+    manifest.version = "2.0.0".into();
+    manifest.permissions = vec!["kv".into()];
+    manifest.timeout_ms = sepia_gateway::plugin::MAX_TIMEOUT_MS;
+    // Replaying these sets in sorted order would make the first value win
+    // on a PAD SPACE primary key. The guest ignores both host responses.
+    let set = |key: &str, value: &str| {
+        json!({"capability":"kv.set","payload":{"key":key,"value":value}}).to_string()
+    };
+    let first = set("k ", "first");
+    let last = set("k", "last");
+    let wasm = wat::parse_str(format!(
+        r#"(module (import "env" "host_call" (func $host (param i32 i32) (result i64)))
+            (memory (export "memory") 1) (data (i32.const 0) "{{}}")
+            (data (i32.const 128) {first:?}) (data (i32.const 256) {last:?})
+            (func (export "handle") (param i32 i32) (result i64)
+                i32.const 128 i32.const {} call $host drop
+                i32.const 256 i32.const {} call $host drop i64.const 2))"#,
+        first.len(),
+        last.len(),
+    ))
+    .unwrap();
+    let package = sepia_gateway::plugin::Package {
+        manifest,
+        wasm,
+        ui: Default::default(),
+        sha256: "cd".repeat(32),
+    };
+    let job = sepia_gateway::plugin_install::start_install(
+        state,
+        package,
+        sepia_gateway::plugin_install::InstalledReview::Unreviewed,
+    )
+    .await
+    .unwrap();
+    state
+        .maintenance()
+        .enter(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let outcome = job.snapshot();
+    let store = &state.store;
+    let stored = store.plugin(&id).await.unwrap().unwrap();
+    if kind == DatabaseKind::MySql {
+        assert_eq!(outcome.phase, "failed", "{outcome:?}");
+        assert!(!outcome.stored);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("plugin migration failed: ambiguous MySQL KV keys")
+        );
+        assert_eq!(stored.version, old_version);
+        assert!(store.plugin_kv_keys(&id).await.unwrap().is_empty());
+    } else {
+        assert_eq!(outcome.phase, "done", "{outcome:?}");
+        assert!(outcome.stored);
+        assert_eq!(stored.version, "2.0.0");
+        for (key, value) in [("k ", "first"), ("k", "last")] {
+            assert_eq!(
+                store.plugin_kv_get(&id, key).await.unwrap().as_deref(),
+                Some(value)
+            );
+            store.plugin_kv_delete(&id, key).await.unwrap();
+        }
+    }
+}
+
+async fn kv_quota_backend_contract(store: &Store, backend: &Backend) {
+    let id = "contract-plugin";
+    let key = "界".repeat(85);
+    let value = "界".repeat(21_845);
+    let shorter = format!("{}ab", &key[..252]);
+    store.plugin_kv_set(id, &shorter, &value).await.unwrap();
+    store.plugin_kv_delete(id, &shorter).await.unwrap();
+    let full = format!("{value}!");
+    store.plugin_kv_set(id, &key, &full).await.unwrap();
+    assert_eq!(
+        store
+            .plugin_kv_set(id, &format!("{key}!"), "")
+            .await
+            .unwrap_err(),
+        "kv_key_too_large"
+    );
+    assert_eq!(
+        store
+            .plugin_kv_set(id, &key, &format!("{full}!"))
+            .await
+            .unwrap_err(),
+        "kv_value_too_large"
+    );
+    assert_eq!(store.plugin_kv_get(id, &key).await.unwrap(), Some(full));
+    store.plugin_kv_delete(id, &key).await.unwrap();
+
+    // Seed a legacy database efficiently. Use two independent pools for the
+    // last row and the last byte, with both contenders starting before either lock.
+    let other = backend.connect().await;
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&backend.url())
+        .await
+        .unwrap();
+    let rows = (0..511)
+        .map(|i| format!("('{id}', '{i:04}', '')"))
+        .collect::<Vec<_>>();
+    sqlx::query(&format!("INSERT INTO plugin_kv VALUES {}", rows.join(",")))
+        .execute(&side)
+        .await
+        .unwrap();
+    let race = |a: Result<(), String>, b: Result<(), String>, code: &str| {
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(a.err().or_else(|| b.err()).unwrap(), code);
+    };
+    let (a, b) = tokio::join!(
+        store.plugin_kv_set(id, "0511", ""),
+        other.plugin_kv_set(id, "0512", "")
+    );
+    race(a, b, "kv_rows_exceeded");
+    assert_eq!(store.plugin_kv_keys(id).await.unwrap().len(), 512);
+    let fill = "x".repeat(8192 - 4);
+    let update = format!(
+        "UPDATE plugin_kv SET value = {} WHERE plugin_id = '{id}'",
+        backend.marks(1)[0]
+    );
+    sqlx::query(&update)
+        .bind(&fill)
+        .execute(&side)
+        .await
+        .unwrap();
+    store.plugin_kv_set(id, "0000", &fill[1..]).await.unwrap();
+    let larger = format!("{fill}x");
+    let (a, b) = tokio::join!(
+        store.plugin_kv_set(id, "0000", &fill),
+        other.plugin_kv_set(id, "0001", &larger)
+    );
+    race(a, b, "kv_bytes_exceeded");
+    assert_eq!(
+        store
+            .plugin_kv_get(id, "0000")
+            .await
+            .unwrap()
+            .unwrap()
+            .len()
+            + store
+                .plugin_kv_get(id, "0001")
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
+        fill.len() * 2
+    );
+    store.plugin_kv_delete(id, "0002").await.unwrap();
+    store.plugin_kv_set(id, "free", &fill).await.unwrap();
+
+    // Already excessive totals can shrink but cannot grow. Oversized values
+    // must strictly shrink, even when still above the new per-value limit.
+    sqlx::query(&update)
+        .bind(&larger)
+        .execute(&side)
+        .await
+        .unwrap();
+    store.plugin_kv_set(id, "0000", &fill).await.unwrap();
+    assert_eq!(
+        store.plugin_kv_set(id, "0000", &larger).await.unwrap_err(),
+        "kv_bytes_exceeded"
+    );
+    sqlx::query(&format!("DELETE FROM plugin_kv WHERE plugin_id = '{id}'"))
+        .execute(&side)
+        .await
+        .unwrap();
+    let legacy = "y".repeat(65_538);
+    sqlx::query(&format!(
+        "INSERT INTO plugin_kv VALUES ('{id}', 'old', {})",
+        backend.marks(1)[0]
+    ))
+    .bind(&legacy)
+    .execute(&side)
+    .await
+    .unwrap();
+    side.close().await;
+    assert_eq!(
+        store.plugin_kv_set(id, "old", &legacy).await.unwrap_err(),
+        "kv_value_too_large"
+    );
+    store.plugin_kv_set(id, "old", &legacy[1..]).await.unwrap();
+    store.plugin_kv_set(id, "old", "").await.unwrap();
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -1178,6 +1366,7 @@ async fn backend_contract(backend: Backend) {
     assert_eq!(loaded.sha256, record.sha256);
     assert_eq!(loaded.manifest.version, "1.2.3");
     assert!(loaded.enabled);
+    migration_key_equivalence(&state, config.kind, loaded.manifest).await;
 
     store
         .plugin_kv_set("contract-plugin", "greeting", "こんにちは🌏")
@@ -1258,8 +1447,24 @@ async fn backend_contract(backend: Backend) {
             .config,
         json!({"changed": true})
     );
+    kv_quota_backend_contract(&store, &backend).await;
     store.delete_plugin("contract-plugin").await.unwrap();
     assert!(store.plugin("contract-plugin").await.unwrap().is_none());
+
+    assert!(
+        store
+            .plugin_kv_keys("contract-plugin")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .plugin_kv_set("contract-plugin", "old", "")
+            .await
+            .unwrap_err(),
+        "kv_plugin_missing"
+    );
 
     // Channel removal detaches attempt history on every engine ------------
     let doomed = store
