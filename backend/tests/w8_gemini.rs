@@ -279,6 +279,7 @@ async fn install_plugin(store: &Store) {
                 ui_bundle: json!({}),
                 sha256: String::new(),
                 installed_at: now.clone(),
+                generation: 0,
                 updated_at: now,
             },
             false,

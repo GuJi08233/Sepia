@@ -101,13 +101,13 @@ pub(crate) const OPTIONAL_TABLES: &[&str] = &[
     "model_fingerprint_runs",
 ];
 
-/// Destination columns added after older source databases were created. They
-/// are nullable, so an old source imports NULL for them instead of failing the
-/// schema preflight.
-const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
+/// Older sources may omit these columns. The INSERT lists only source columns,
+/// so PostgreSQL supplies NULL or, for plugins.generation, its default of 0.
+const OPTIONAL_SOURCE_COLUMNS: &[(&str, &str)] = &[
     ("client_keys", "client_key_nonce"),
     ("client_keys", "client_key_ciphertext"),
     ("requests", "priced"),
+    ("plugins", "generation"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
@@ -450,7 +450,7 @@ async fn validate_schema(
             ));
         }
         for extra in target_names.difference(&source_names) {
-            if is_added_nullable_column(table, extra) {
+            if OPTIONAL_SOURCE_COLUMNS.contains(&(*table, *extra)) {
                 continue;
             }
             issues.push(format!(
@@ -854,12 +854,6 @@ pub(crate) fn is_boolean_column(table: &str, column: &str) -> bool {
 
 pub(crate) fn is_optional_table(table: &str) -> bool {
     OPTIONAL_TABLES.contains(&table)
-}
-
-fn is_added_nullable_column(table: &str, column: &str) -> bool {
-    ADDED_NULLABLE_COLUMNS
-        .iter()
-        .any(|(known_table, known_column)| *known_table == table && *known_column == column)
 }
 
 /// `format_type` appends modifiers (`character varying(255)`); compare the

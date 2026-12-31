@@ -9,7 +9,10 @@
 //! is capped. No WASI is provided, so outbound network only flows through the
 //! audited host http capability. Reverse sessions are owned by the host.
 
-use crate::{KeyStore, Store, store::PluginRecord};
+use crate::{
+    KeyStore, Store,
+    store::{PluginCall, PluginOwner, PluginRecord},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -256,7 +259,7 @@ fn declared_http_origin(value: &str) -> Result<url::Origin, String> {
     Ok(http_url(value).map_err(|_| invalid)?.origin())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.len() < 2 || bytes.len() > 64 || !bytes[0].is_ascii_lowercase() {
         return false;
@@ -1879,6 +1882,93 @@ fn rewrite_module_specifiers(
     (output, true)
 }
 
+mod migration;
+pub(crate) use migration::MigrationWrites;
+mod reload;
+pub(crate) use reload::ReloadLease;
+pub use reload::{ReloadError, RuntimeWriteGuard, SharedRuntime, reload_shared, shared};
+
+/// Borrow the invocation inputs without copying package data or configuration.
+#[derive(Clone, Copy)]
+pub struct CallRef<'a> {
+    id: &'a str,
+    enabled: bool,
+    manifest: &'a Manifest,
+    config: &'a Value,
+    sha256: &'a str,
+    installed_at: &'a str,
+    generation: i64,
+}
+
+impl<'a> From<&'a PluginRecord> for CallRef<'a> {
+    fn from(record: &'a PluginRecord) -> Self {
+        Self {
+            id: &record.id,
+            enabled: record.enabled,
+            manifest: &record.manifest,
+            config: &record.config,
+            sha256: &record.sha256,
+            installed_at: &record.installed_at,
+            generation: record.generation,
+        }
+    }
+}
+
+impl<'a> From<&'a PluginCall> for CallRef<'a> {
+    fn from(record: &'a PluginCall) -> Self {
+        Self {
+            id: &record.id,
+            enabled: record.enabled,
+            manifest: &record.manifest,
+            config: &record.config,
+            sha256: &record.sha256,
+            installed_at: &record.installed_at,
+            generation: record.generation,
+        }
+    }
+}
+
+impl CallRef<'_> {
+    // Lifecycle notifications carry the row as it was before the toggle.
+    fn enabled_for(self, event: &str) -> bool {
+        match event {
+            "plugin.enabled" => true,
+            "plugin.disabled" => false,
+            _ => self.enabled,
+        }
+    }
+
+    pub(crate) fn owner(self, event: &str) -> PluginOwner {
+        PluginOwner {
+            id: self.id.to_owned(),
+            installed_at: self.installed_at.to_owned(),
+            generation: self.generation,
+            version: self.manifest.version.clone(),
+            sha256: self.sha256.to_owned(),
+            enabled: self.enabled_for(event),
+        }
+    }
+}
+
+struct LoadedModule {
+    module: Module,
+    call: PluginCall,
+}
+
+impl LoadedModule {
+    fn with_config(&self, enabled: bool, config: Value) -> PluginCall {
+        PluginCall {
+            id: self.call.id.clone(),
+            enabled: self.call.enabled && enabled,
+            manifest: self.call.manifest.clone(),
+            config,
+            sha256: self.call.sha256.clone(),
+            installed_at: self.call.installed_at.clone(),
+            generation: self.call.generation,
+        }
+    }
+}
+
 // stderr may block indefinitely. Share one writer across runtimes, outside
 // Tokio's blocking pool. Each queued message is already bounded by MAX_IO_BYTES.
 static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyLock::new(|| {
@@ -1896,9 +1986,10 @@ static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyL
 });
 
 pub struct PluginRuntime {
-    engine: Engine,
+    compiler: reload::PluginCompiler,
+    generation: u64,
     logs: mpsc::Sender<String>,
-    modules: HashMap<String, Module>,
+    modules: HashMap<String, LoadedModule>,
     pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
 }
 impl PluginRuntime {
@@ -1909,60 +2000,21 @@ impl PluginRuntime {
         config.wasm_threads(false);
         let engine = Engine::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
-            engine,
+            compiler: reload::PluginCompiler::new(engine),
+            generation: 0,
             logs: PLUGIN_LOGS.clone(),
             modules: HashMap::new(),
             sessions: HashMap::new(),
         })
     }
     pub fn validate_module(&self, wasm: &[u8]) -> Result<(), String> {
-        Module::new(&self.engine, wasm)
+        Module::new(&self.compiler.engine, wasm)
             .map(|_| ())
             .map_err(|e| format!("invalid plugin module: {e}"))
     }
 
-    pub async fn reload(&mut self, store: &Store) -> Result<(), String> {
-        let mut modules = HashMap::new();
-        let mut sessions = HashMap::new();
-        for record in store.plugin_records().await? {
-            if record.status == "uninstalling" {
-                continue;
-            }
-            match Module::new(&self.engine, &record.wasm) {
-                Ok(module) => {
-                    if record.enabled && record.manifest.has_permission("session") {
-                        let hub = self
-                            .sessions
-                            .get(&record.id)
-                            .filter(|hub| hub.sha256 == record.sha256)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                Arc::new(crate::plugin_session::Hub::new(record.sha256))
-                            });
-                        sessions.insert(record.id.clone(), hub);
-                    }
-                    modules.insert(record.id, module);
-                }
-                Err(error) => {
-                    eprintln!("plugin {} quarantined: {error}", record.id);
-                    store.set_plugin_enabled(&record.id, false, "error").await?;
-                }
-            }
-        }
-        for (id, old) in std::mem::replace(&mut self.sessions, sessions) {
-            if !self
-                .sessions
-                .get(&id)
-                .is_some_and(|hub| Arc::ptr_eq(&old, hub))
-            {
-                old.close().await;
-            }
-        }
-        self.modules = modules;
-        Ok(())
-    }
     pub fn spawn_epoch_ticker(&self) -> tokio::task::JoinHandle<()> {
-        let engine = self.engine.clone();
+        let engine = self.compiler.engine.clone();
         tokio::spawn(async move {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_millis(EPOCH_TICK_MS));
@@ -1995,64 +2047,145 @@ impl PluginRuntime {
         payload: Value,
         admin: Option<AdminContext>,
     ) -> Result<Value, String> {
-        let module = Module::new(&self.engine, wasm).map_err(|e| e.to_string())?;
-        self.invoke_using_module(
-            store, keys, http, record, module, event, payload, admin, None, None,
-        )
-        .await
+        let module = self
+            .compiler
+            .compile(wasm.to_vec())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.with_module(record.into(), module, event)
+            .invoke(store, keys, http, payload, admin, None, None)
+            .await
     }
     #[allow(clippy::too_many_arguments)]
-    pub async fn invoke_tracked(
+    pub async fn invoke_tracked<'a>(
         &self,
         store: &Store,
         keys: &KeyStore,
         http: &reqwest::Client,
-        record: &PluginRecord,
+        record: impl Into<CallRef<'a>> + Send,
         event: &str,
         payload: Value,
         admin: Option<AdminContext>,
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     ) -> Result<Value, String> {
-        let module = self
-            .modules
-            .get(&record.id)
-            .ok_or_else(|| format!("plugin {} not loaded", record.id))?
-            .clone();
-        self.invoke_using_module(
-            store,
-            keys,
-            http,
+        self.invocation(record.into(), event)?
+            .invoke(
+                store,
+                keys,
+                http,
+                payload,
+                admin,
+                connect_fault,
+                proxy_health,
+            )
+            .await
+    }
+
+    pub(crate) fn invocation<'a>(
+        &self,
+        record: CallRef<'a>,
+        event: &'a str,
+    ) -> Result<Invocation<'a>, String> {
+        let loaded = self.modules.get(record.id).ok_or("plugin not loaded")?;
+        if loaded.call.installed_at != record.installed_at
+            || loaded.call.generation != record.generation
+            || loaded.call.sha256 != record.sha256
+            || loaded.call.enabled != record.enabled_for(event)
+        {
+            return Err("plugin runtime changing".into());
+        }
+        Ok(self.with_module(record, loaded.module.clone(), event))
+    }
+
+    pub(crate) fn with_module<'a>(
+        &self,
+        record: CallRef<'a>,
+        module: Module,
+        event: &'a str,
+    ) -> Invocation<'a> {
+        let session = self
+            .sessions
+            .get(record.id)
+            .filter(|hub| {
+                hub.sha256 == record.sha256
+                    && hub.installed_at == record.installed_at
+                    && hub.generation == record.generation
+                    && record.manifest.has_permission("session")
+            })
+            .cloned();
+        Invocation {
+            owner: record.owner(event),
+            logs: self.logs.clone(),
             record,
             module,
             event,
+            session,
+        }
+    }
+}
+
+// Pin just this invocation's module and hub. A guest can synchronously call
+// back into the management API, so RPC must not borrow the runtime guard.
+pub(crate) struct Invocation<'a> {
+    owner: PluginOwner,
+    logs: mpsc::Sender<String>,
+    record: CallRef<'a>,
+    module: Module,
+    event: &'a str,
+    session: Option<Arc<crate::plugin_session::Hub>>,
+}
+
+impl Invocation<'_> {
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke(
+        self,
+        store: &Store,
+        keys: &KeyStore,
+        http: &reqwest::Client,
+        payload: Value,
+        admin: Option<AdminContext>,
+        connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+    ) -> Result<Value, String> {
+        self.invoke_guest(
+            store,
+            keys,
+            http,
             payload,
             admin,
             connect_fault,
             proxy_health,
+            None,
         )
         .await
+        .map(|(value, _)| value)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn invoke_using_module(
-        &self,
+    async fn invoke_guest(
+        self,
         store: &Store,
         keys: &KeyStore,
         http: &reqwest::Client,
-        record: &PluginRecord,
-        module: Module,
-        event: &str,
         payload: Value,
         admin: Option<AdminContext>,
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
-    ) -> Result<Value, String> {
+        migration: Option<Box<MigrationWrites>>,
+    ) -> Result<(Value, Option<Box<MigrationWrites>>), String> {
+        let Self {
+            owner,
+            logs,
+            record,
+            module,
+            event,
+            session,
+        } = self;
         let timeout_ms = record.manifest.timeout_ms;
         let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
-        let manifest = record.manifest.clone();
-        let config = record.config.clone();
-        let plugin_id = record.id.clone();
+        let manifest = record.manifest.to_owned();
+        let config = record.config.to_owned();
         let entry = manifest.entry.clone();
         let memory_bytes = (manifest.memory_mib as usize) * 1024 * 1024;
         let input = json!({"event": event, "payload": payload, "config": config});
@@ -2062,28 +2195,25 @@ impl PluginRuntime {
         }
         let host = HostState {
             deadline,
-            session: self
-                .sessions
-                .get(&plugin_id)
-                .filter(|hub| hub.sha256 == record.sha256 && manifest.has_permission("session"))
-                .cloned(),
+            migration,
+            session,
             session_write: event == "http.rpc" && manifest.has_permission("rpc:write"),
             store: store.clone(),
             keys: keys.clone(),
             http: http.clone(),
-            plugin_id,
+            owner,
             manifest,
             input: input_bytes,
-            logs: self.logs.clone(),
+            logs,
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
             connect_fault,
             proxy_health,
         };
-        let engine = self.engine.clone();
+        let engine = module.engine().clone();
         deadline.check()?;
-        let mut worker = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut worker = tokio::task::spawn_blocking(move || -> Result<_, String> {
             deadline.check()?;
             let mut wasm_store = WasmStore::new(&engine, host);
             wasm_store.limiter(|state| &mut state.limits);
@@ -2145,7 +2275,11 @@ impl PluginRuntime {
             let value: Value =
                 serde_json::from_slice(slice).map_err(|e| format!("plugin output json: {e}"))?;
             deadline.check()?;
-            Ok(value)
+            let writes = wasm_store.data_mut().migration.take();
+            if writes.as_ref().is_some_and(|writes| writes.failed) {
+                return Err("plugin migration KV operation failed".into());
+            }
+            Ok((value, writes))
         });
         match deadline.wait(&mut worker).await {
             Ok(joined) => joined.map_err(|e| e.to_string())?,
@@ -2202,12 +2336,13 @@ fn write_input(
 
 struct HostState {
     deadline: InvocationDeadline,
+    migration: Option<Box<MigrationWrites>>,
     session: Option<Arc<crate::plugin_session::Hub>>,
     session_write: bool,
     store: Store,
     keys: KeyStore,
     http: reqwest::Client,
-    plugin_id: String,
+    owner: PluginOwner,
     manifest: Manifest,
     input: Vec<u8>,
     logs: mpsc::Sender<String>,
@@ -2258,9 +2393,12 @@ impl HostState {
                 .map_err(|e| e.to_string())?
         } else {
             let data_len = memory.data(&*caller).len();
-            (data_len - bytes.len() - 16) as i32
+            data_len
+                .checked_sub(bytes.len() + 16)
+                .ok_or("host response does not fit")? as i32
         };
-        let end = ptr as usize + bytes.len();
+        let start = usize::try_from(ptr).map_err(|_| "invalid host response pointer")?;
+        let end = start + bytes.len();
         let current = memory.data_size(&*caller);
         if end > current {
             let needed_pages = (end - current).div_ceil(65536);
@@ -2280,7 +2418,7 @@ impl HostState {
             }
         }
         let data = memory.data_mut(&mut *caller);
-        data[ptr as usize..end].copy_from_slice(bytes);
+        data[start..end].copy_from_slice(bytes);
         Ok(((ptr as i64) << 32) | bytes.len() as i64)
     }
 }
@@ -2301,45 +2439,48 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
         .and_then(Value::as_str)
         .unwrap_or("");
     let payload = request.get("payload").cloned().unwrap_or(json!({}));
-    let state = caller.data();
-    let store = state.store.clone();
-    let keys = state.keys.clone();
-    let http = state.http.clone();
-    let plugin_id = state.plugin_id.clone();
-    let manifest = state.manifest.clone();
+    let state = caller.data_mut();
     let handle = state.runtime.clone();
-    let connect_fault = state.connect_fault.clone();
-    let proxy_health = state.proxy_health.clone();
-    let session = state.session.clone();
-    let session_write = state.session_write;
-    let admin = state.admin.clone();
-    let logs = state.logs.clone();
-    let dispatch = async move {
-        if capability.starts_with("session.") {
-            let hub = session.ok_or("permission session not granted or plugin inactive")?;
+    let is_kv = capability.starts_with("kv.");
+    let dispatch = async {
+        if is_kv && let Some(writes) = &mut state.migration {
+            writes
+                .dispatch(
+                    &state.store,
+                    &state.owner,
+                    &state.manifest,
+                    capability,
+                    payload,
+                )
+                .await
+        } else if capability.starts_with("session.") {
+            let hub = state
+                .session
+                .as_ref()
+                .ok_or("permission session not granted or plugin inactive")?;
             hub.capability(
-                &store,
-                &keys,
-                &plugin_id,
+                &state.store,
+                &state.keys,
+                &state.owner,
                 capability,
                 payload,
-                session_write,
+                state.session_write,
             )
             .await
         } else if capability == "admin.request" {
-            host_admin(admin, &manifest, payload).await
+            host_admin(state.admin.clone(), &state.manifest, payload).await
         } else {
             dispatch_capability(
-                &store,
-                &keys,
-                &http,
-                &plugin_id,
-                &manifest,
-                &logs,
+                &state.store,
+                &state.keys,
+                &state.http,
+                &state.owner,
+                &state.manifest,
+                &state.logs,
                 capability,
                 payload,
-                connect_fault.as_deref(),
-                proxy_health.as_deref(),
+                state.connect_fault.as_deref(),
+                state.proxy_health.as_deref(),
             )
             .await
         }
@@ -2349,22 +2490,42 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let outcome = handle
         .block_on(deadline.wait(dispatch))
         .map_err(wasmtime::Error::msg)?;
+    let failed = outcome.is_err();
     let response = match outcome {
         Ok(value) => json!({"ok": true, "result": value}),
         Err(error) => json!({"ok": false, "error": error}),
     };
-    let bytes = serde_json::to_vec(&response).unwrap_or_default();
     deadline.check().map_err(wasmtime::Error::msg)?;
-    let packed = match HostState::write_guest_bytes(&mut caller, &bytes) {
-        Ok(packed) => packed,
-        Err(error) => error_response(&mut caller, &error),
-    };
+    let delivery = serde_json::to_vec(&response)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| HostState::write_guest_bytes(&mut caller, &bytes));
+    // An enumeration can fit the migration read budget but exceed the host
+    // response limit. The guest may ignore either error and return valid JSON.
+    if is_kv
+        && (failed || delivery.is_err())
+        && let Some(writes) = &mut caller.data_mut().migration
+    {
+        writes.failed = true;
+    }
+    let packed = delivery.unwrap_or_else(|error| error_response(&mut caller, &error));
     deadline.check().map_err(wasmtime::Error::msg)?;
     Ok(packed)
 }
 fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
     let bytes = serde_json::to_vec(&json!({"ok": false, "error": error})).unwrap_or_default();
     HostState::write_guest_bytes(caller, &bytes).unwrap_or(0)
+}
+
+fn kv_value(payload: &Value) -> String {
+    // Store the value verbatim: strings raw (matching kv.get, which
+    // returns a raw string), non-strings as compact JSON. Using
+    // Value::to_string() here would JSON-quote strings ("\"1\""),
+    // breaking numeric counters and round-trips.
+    match payload.get("value") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
 }
 
 // The capability dispatcher carries the full host context (store/keys/http/
@@ -2375,7 +2536,7 @@ async fn dispatch_capability(
     store: &Store,
     keys: &KeyStore,
     http: &reqwest::Client,
-    plugin_id: &str,
+    owner: &PluginOwner,
     manifest: &Manifest,
     logs: &mpsc::Sender<String>,
     capability: &str,
@@ -2401,32 +2562,37 @@ async fn dispatch_capability(
     if required == "secret" && key.starts_with("session:") {
         return Err("reserved session credential".into());
     }
-    match capability {
-        "kv.get" => Ok(json!({ "value": store.plugin_kv_get(plugin_id, &key).await? })),
+    // Only storage capabilities take the short parent-row lock. A guest
+    // can block in I/O between calls and resume after a package change.
+    if capability == "log.write" {
+        let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+        if let Ok(slot) = logs.try_reserve() {
+            slot.send(format!("[plugin {}] {message}", owner.id));
+        }
+        return Ok(json!({}));
+    }
+    if capability == "http.request" {
+        return host_http(http, manifest, payload, connect_fault, proxy_health).await;
+    }
+    let mut tx = owner.lock(store).await?;
+    let data = owner.data(&mut tx);
+    let result = match capability {
+        "kv.get" => json!({ "value": data.kv_get(&key).await? }),
         "kv.set" => {
-            // Store the value verbatim: strings raw (matching kv.get, which
-            // returns a raw string), non-strings as compact JSON. Using
-            // Value::to_string() here would JSON-quote strings ("\"1\""),
-            // breaking numeric counters and round-trips.
-            let value = match payload.get("value") {
-                Some(Value::String(text)) => text.clone(),
-                Some(other) => other.to_string(),
-                None => String::new(),
-            };
-            store.plugin_kv_set(plugin_id, &key, &value).await?;
-            Ok(json!({}))
+            data.kv_set(&key, &kv_value(&payload)).await?;
+            json!({})
         }
         "kv.delete" => {
-            store.plugin_kv_delete(plugin_id, &key).await?;
-            Ok(json!({}))
+            data.kv_delete(&key).await?;
+            json!({})
         }
-        "kv.keys" => Ok(json!({ "keys": store.plugin_kv_keys(plugin_id).await? })),
+        "kv.keys" => json!({ "keys": data.kv_keys().await? }),
         "secret.get" => {
-            let value = match store.plugin_secret_get(plugin_id, &key).await? {
+            let value = match data.secret_get(&key).await? {
                 Some((nonce, ciphertext)) => Some(keys.decrypt(&nonce, &ciphertext)?.to_string()),
                 None => None,
             };
-            Ok(json!({ "value": value }))
+            json!({"value": value})
         }
         "secret.set" => {
             let value = payload
@@ -2434,27 +2600,17 @@ async fn dispatch_capability(
                 .and_then(Value::as_str)
                 .ok_or("secret value required")?;
             let (nonce, ciphertext) = keys.encrypt(value)?;
-            store
-                .plugin_secret_set(plugin_id, &key, &nonce, &ciphertext)
-                .await?;
-            Ok(json!({}))
+            data.secret_set(&key, &nonce, &ciphertext).await?;
+            json!({})
         }
         "secret.delete" => {
-            store.plugin_secret_delete(plugin_id, &key).await?;
-            Ok(json!({}))
+            data.secret_delete(&key).await?;
+            json!({})
         }
-        "log.write" => {
-            // Best effort: drop new lines on saturation without waiting or
-            // allocating another copy of the guest message.
-            if let Ok(slot) = logs.try_reserve() {
-                let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
-                slot.send(format!("[plugin {plugin_id}] {message}"));
-            }
-            Ok(json!({}))
-        }
-        "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
-        _ => Err(format!("unknown capability {capability}")),
-    }
+        _ => return Err(format!("unknown capability {capability}")),
+    };
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(result)
 }
 async fn host_http(
     http: &reqwest::Client,
@@ -2626,12 +2782,6 @@ async fn read_host_response(
     Ok(bytes)
 }
 
-/// Shared, swappable runtime handle stored in AppState.
-pub type SharedRuntime = Arc<tokio::sync::RwLock<PluginRuntime>>;
-pub fn shared(runtime: PluginRuntime) -> SharedRuntime {
-    Arc::new(tokio::sync::RwLock::new(runtime))
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("plugin subscriptions unavailable")]
 pub struct SubscriptionLoadError;
@@ -2650,29 +2800,19 @@ impl From<String> for HookError {
     }
 }
 
-/// A successful empty result is distinct from a failed query or malformed row.
+/// Inspect stored subscriptions with a typed failure. Live dispatch uses the
+/// published runtime below, while this API is used by diagnostics and tests.
 pub async fn subscribers(
     store: &Store,
     event: &str,
-) -> Result<Vec<PluginRecord>, SubscriptionLoadError> {
-    let mut records: Vec<PluginRecord> = store
-        .plugin_records()
+) -> Result<Vec<PluginCall>, SubscriptionLoadError> {
+    let mut records = store
+        .enabled_plugin_calls()
         .await
-        .map_err(|_| SubscriptionLoadError)?
-        .into_iter()
-        .filter(|record| record.enabled && record.manifest.has_event(event))
-        .collect();
+        .map_err(|_| SubscriptionLoadError)?;
+    records.retain(|record| record.manifest.has_event(event));
     records.sort_by_key(|record| record.manifest.priority);
     Ok(records)
-}
-
-async fn hook_subscribers(
-    store: &Store,
-    event: &'static str,
-) -> Result<Vec<PluginRecord>, HookError> {
-    subscribers(store, event)
-        .await
-        .map_err(|_| HookError::SubscriptionsUnavailable(event))
 }
 
 pub(crate) fn report_subscription_failure(event: &'static str, request_id: &str) {
@@ -2691,6 +2831,80 @@ pub(crate) fn report_subscription_failure(event: &'static str, request_id: &str)
             "plugin subscriptions unavailable event={event} request={request_id} failures={count}"
         );
     }
+}
+
+impl PluginRuntime {
+    // Publication grants access, storage can revoke it immediately. An enabled
+    // replacement keeps the old module and subscriptions until the swap, with
+    // live config from this installation only. Never resurrect a missing row.
+    async fn ordered_calls(
+        &self,
+        store: &Store,
+        events: &[&str],
+    ) -> Result<Vec<PluginCall>, String> {
+        let mut configs = store
+            .enabled_plugin_configs()
+            .await
+            .map_err(|_| "plugin configuration lookup failed".to_string())?;
+        let mut records: Vec<_> = self
+            .modules
+            .values()
+            .filter(|loaded| {
+                loaded.call.enabled
+                    && events
+                        .iter()
+                        .any(|event| loaded.call.manifest.has_event(event))
+            })
+            .filter_map(|loaded| {
+                let (_, config) = configs
+                    .remove(&loaded.call.id)
+                    .filter(|(installed_at, _)| *installed_at == loaded.call.installed_at)?;
+                // Decode only subscribed, still-active installations. A bad
+                // config excludes just its owner, never the other hooks.
+                let Ok(config) = serde_json::from_str(&config) else {
+                    eprintln!("plugin {} skipped: invalid configuration", loaded.call.id);
+                    return None;
+                };
+                Some(loaded.with_config(true, config))
+            })
+            .collect();
+        records.sort_by(|a, b| {
+            a.manifest
+                .priority
+                .cmp(&b.manifest.priority)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(records)
+    }
+
+    pub(crate) async fn plugin_call(
+        &self,
+        store: &Store,
+        id: &str,
+    ) -> Result<Option<PluginCall>, String> {
+        let Some(loaded) = self.modules.get(id) else {
+            // Keep the disabled response for quarantined and cold plugins.
+            return Ok(store
+                .plugin_call_with_status(id)
+                .await?
+                .filter(|(call, _)| !call.enabled)
+                .map(|(call, _)| call));
+        };
+        Ok(store
+            .plugin_dispatch_config(id, &loaded.call.installed_at)
+            .await?
+            .map(|(enabled, config)| loaded.with_config(enabled, config)))
+    }
+}
+
+fn route_calls(records: &[PluginCall]) -> impl Iterator<Item = (&'static str, &PluginCall)> {
+    ["relay.route.filter", "relay.strategy"]
+        .into_iter()
+        .flat_map(move |event| {
+            records.iter().filter_map(move |record| {
+                record.manifest.has_event(event).then_some((event, record))
+            })
+        })
 }
 
 /// Generic plugin hooks (relay rewrites, completion observation, migration,
@@ -2718,49 +2932,62 @@ pub async fn host_http_client(state: &crate::server::AppState) -> crate::proxy::
 /// other outcome with a pool entry proves the proxy forwarded, so success
 /// clears the streak. Direct selections record nothing.
 #[allow(clippy::too_many_arguments)] // Same shape as invoke_tracked plus the caller's selection.
-pub async fn invoke_with_selection(
+pub async fn invoke_with_selection<'a>(
     state: &crate::server::AppState,
     runtime: &PluginRuntime,
     selection: &crate::proxy::Selection,
-    record: &PluginRecord,
+    record: impl Into<CallRef<'a>> + Send,
     event: &str,
     payload: Value,
     admin: Option<AdminContext>,
 ) -> Result<Value, String> {
-    let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let started = std::time::Instant::now();
-    let result = runtime
-        .invoke_tracked(
-            &state.store,
-            &state.keys,
-            &selection.client,
-            record,
-            event,
-            payload,
-            admin,
-            None,
-            Some(verdicts.clone()),
-        )
-        .await;
-    if selection.entry_id.is_some() {
-        // Snapshot the per-send verdicts (no lock held across await): record
-        // every actual send in order; no HTTP call contributes nothing. The
-        // plugin's own return value never supplies attribution.
-        let outcomes = verdicts.lock().unwrap().clone();
-        for healthy in outcomes {
-            state
-                .proxies
-                .record(
-                    &state.store,
-                    selection,
-                    healthy,
-                    started.elapsed().as_millis() as i64,
-                    "plugin host http connection failed",
-                )
-                .await;
+    runtime
+        .invocation(record.into(), event)?
+        .invoke_with_selection(state, selection, payload, admin)
+        .await
+}
+
+impl Invocation<'_> {
+    pub(crate) async fn invoke_with_selection(
+        self,
+        state: &crate::server::AppState,
+        selection: &crate::proxy::Selection,
+        payload: Value,
+        admin: Option<AdminContext>,
+    ) -> Result<Value, String> {
+        let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = std::time::Instant::now();
+        let result = self
+            .invoke(
+                &state.store,
+                &state.keys,
+                &selection.client,
+                payload,
+                admin,
+                None,
+                Some(verdicts.clone()),
+            )
+            .await;
+        if selection.entry_id.is_some() {
+            // Snapshot the per-send verdicts (no lock held across await): record
+            // every actual send in order; no HTTP call contributes nothing. The
+            // plugin's own return value never supplies attribution.
+            let outcomes = verdicts.lock().unwrap().clone();
+            for healthy in outcomes {
+                state
+                    .proxies
+                    .record(
+                        &state.store,
+                        selection,
+                        healthy,
+                        started.elapsed().as_millis() as i64,
+                        "plugin host http connection failed",
+                    )
+                    .await;
+            }
         }
+        result
     }
-    result
 }
 
 /// Rewrite hooks fail closed: a plugin error aborts the request. The first
@@ -2769,12 +2996,15 @@ pub async fn rewrite_request(
     state: &crate::server::AppState,
     request: &crate::protocol::ChatRequest,
 ) -> Result<crate::protocol::ChatRequest, HookError> {
-    let records = hook_subscribers(&state.store, "relay.request.before_route").await?;
+    let runtime = state.plugins.read().await;
+    let records = runtime
+        .ordered_calls(&state.store, &["relay.request.before_route"])
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable("relay.request.before_route"))?;
     if records.is_empty() {
         return Ok(request.clone());
     }
     let mut current = request.clone();
-    let runtime = state.plugins.read().await;
     let selection = host_http_client(state).await;
     for record in records {
         let payload = request_json(&current);
@@ -2788,7 +3018,7 @@ pub async fn rewrite_request(
             None,
         )
         .await
-        .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        .map_err(|error| HookError::Execution(format!("plugin {}: {error}", record.id)))?;
         if let Some(value) = output.get("request") {
             current = apply_request(&current, value)?;
         }
@@ -2807,49 +3037,47 @@ pub async fn filter_candidates(
     // No subscribers ⇒ no plugin host HTTP is needed. Resolving the gateway
     // default pool here would advance its round-robin cursor on EVERY request
     // even when no plugin runs, starving the provider-bound rotation.
-    let filter_subs = hook_subscribers(&state.store, "relay.route.filter").await?;
-    let strategy_subs = hook_subscribers(&state.store, "relay.strategy").await?;
-    if filter_subs.is_empty() && strategy_subs.is_empty() {
+    let runtime = state.plugins.read().await;
+    let records = runtime
+        .ordered_calls(&state.store, &["relay.route.filter", "relay.strategy"])
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable("relay.route.filter"))?;
+    let mut calls = route_calls(&records).peekable();
+    if calls.peek().is_none() {
         return Ok(current);
     }
-    let runtime = state.plugins.read().await;
     let selection = host_http_client(state).await;
-    for (event, records) in [
-        ("relay.route.filter", filter_subs),
-        ("relay.strategy", strategy_subs),
-    ] {
-        for record in records {
-            let payload = json!({
-                "model": model,
-                "candidates": current
-                    .iter()
-                    .map(|(provider_id, model)| json!({"provider_id": provider_id, "model": model}))
-                    .collect::<Vec<_>>(),
-            });
-            let output =
-                invoke_with_selection(state, &runtime, &selection, &record, event, payload, None)
-                    .await
-                    .map_err(|error| format!("plugin {}: {error}", record.id))?;
-            if let Some(excluded) = output.get("exclude_channel_ids").and_then(Value::as_array) {
-                let excluded: Vec<i64> = excluded.iter().filter_map(Value::as_i64).collect();
-                current.retain(|(provider_id, _)| !excluded.contains(provider_id));
+    for (event, record) in calls {
+        let payload = json!({
+            "model": model,
+            "candidates": current
+                .iter()
+                .map(|(provider_id, model)| json!({"provider_id": provider_id, "model": model}))
+                .collect::<Vec<_>>(),
+        });
+        let output =
+            invoke_with_selection(state, &runtime, &selection, record, event, payload, None)
+                .await
+                .map_err(|error| HookError::Execution(format!("plugin {}: {error}", record.id)))?;
+        if let Some(excluded) = output.get("exclude_channel_ids").and_then(Value::as_array) {
+            let excluded: Vec<i64> = excluded.iter().filter_map(Value::as_i64).collect();
+            current.retain(|(provider_id, _)| !excluded.contains(provider_id));
+        }
+        if let Some(ordered) = output.get("candidates").and_then(Value::as_array) {
+            let mut reordered = Vec::new();
+            for entry in ordered {
+                let provider_id = entry.get("provider_id").and_then(Value::as_i64);
+                let model = entry.get("model").and_then(Value::as_str);
+                if let (Some(provider_id), Some(model)) = (provider_id, model)
+                    && let Some(found) = current
+                        .iter()
+                        .find(|(id, name)| *id == provider_id && name == model)
+                {
+                    reordered.push(found.clone());
+                }
             }
-            if let Some(ordered) = output.get("candidates").and_then(Value::as_array) {
-                let mut reordered = Vec::new();
-                for entry in ordered {
-                    let provider_id = entry.get("provider_id").and_then(Value::as_i64);
-                    let model = entry.get("model").and_then(Value::as_str);
-                    if let (Some(provider_id), Some(model)) = (provider_id, model)
-                        && let Some(found) = current
-                            .iter()
-                            .find(|(id, name)| *id == provider_id && name == model)
-                    {
-                        reordered.push(found.clone());
-                    }
-                }
-                if !reordered.is_empty() {
-                    current = reordered;
-                }
+            if !reordered.is_empty() {
+                current = reordered;
             }
         }
     }
@@ -2868,13 +3096,16 @@ pub async fn rewrite_upstream(
     body: &Value,
     headers: &[(String, String)],
 ) -> Result<(Value, Vec<(String, String)>), HookError> {
-    let records = hook_subscribers(&state.store, "relay.request.before_upstream").await?;
+    let runtime = state.plugins.read().await;
+    let records = runtime
+        .ordered_calls(&state.store, &["relay.request.before_upstream"])
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable("relay.request.before_upstream"))?;
     if records.is_empty() {
         return Ok((body.clone(), headers.to_vec()));
     }
     let mut current_body = body.clone();
     let mut current_headers = headers.to_vec();
-    let runtime = state.plugins.read().await;
     let selection = host_http_client(state).await;
     for record in records {
         let visible_headers: Vec<Value> = current_headers
@@ -2897,7 +3128,7 @@ pub async fn rewrite_upstream(
             None,
         )
         .await
-        .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        .map_err(|error| HookError::Execution(format!("plugin {}: {error}", record.id)))?;
         if let Some(value) = output.get("body") {
             current_body = value.clone();
         }
@@ -2935,12 +3166,15 @@ pub async fn rewrite_response(
     model: &str,
     response: &Value,
 ) -> Result<Value, HookError> {
-    let records = hook_subscribers(&state.store, "relay.response.before_send").await?;
+    let runtime = state.plugins.read().await;
+    let records = runtime
+        .ordered_calls(&state.store, &["relay.response.before_send"])
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable("relay.response.before_send"))?;
     if records.is_empty() {
         return Ok(response.clone());
     }
     let mut current = response.clone();
-    let runtime = state.plugins.read().await;
     let selection = host_http_client(state).await;
     for record in records {
         let output = invoke_with_selection(
@@ -2953,7 +3187,7 @@ pub async fn rewrite_response(
             None,
         )
         .await
-        .map_err(|error| format!("plugin {}: {error}", record.id))?;
+        .map_err(|error| HookError::Execution(format!("plugin {}: {error}", record.id)))?;
         if let Some(value) = output.get("response") {
             current = value.clone();
         }
@@ -2967,18 +3201,24 @@ pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
     let activity = state.maintenance().track();
     tokio::spawn(async move {
         let _activity = activity;
-        let Ok(records) = subscribers(&state.store, "relay.completed").await else {
-            let request_id = payload
-                .get("request_id")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            report_subscription_failure("relay.completed", request_id);
-            return;
+        let runtime = state.plugins.read().await;
+        let records = match runtime
+            .ordered_calls(&state.store, &["relay.completed"])
+            .await
+        {
+            Ok(records) => records,
+            Err(_) => {
+                let request_id = payload
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                report_subscription_failure("relay.completed", request_id);
+                return;
+            }
         };
         if records.is_empty() {
             return;
         }
-        let runtime = state.plugins.read().await;
         let selection = host_http_client(&state).await;
         for record in records {
             let _ = invoke_with_selection(
@@ -3098,9 +3338,9 @@ pub async fn provider_models(
             .plugin_id
             .clone()
             .ok_or("provider is not plugin-backed")?;
-        let record = state
-            .store
-            .plugin(&plugin_id)
+        let runtime = state.plugins.read().await;
+        let record = runtime
+            .plugin_call(&state.store, &plugin_id)
             .await?
             .ok_or_else(|| format!("plugin {plugin_id} not found"))?;
         if !record.enabled {
@@ -3111,7 +3351,6 @@ pub async fn provider_models(
                 "plugin {plugin_id} does not handle provider.models"
             ));
         }
-        let runtime = state.plugins.read().await;
         if record.manifest.has_permission("session")
             && crate::relay::outbound_protocol(provider) == crate::protocol::Protocol::Gemini
         {
@@ -3233,9 +3472,9 @@ pub async fn provider_fetch(
         .plugin_id
         .clone()
         .ok_or_else(|| plugin_error("provider is not plugin-backed".into()))?;
-    let record = state
-        .store
-        .plugin(&plugin_id)
+    let runtime = state.plugins.read().await;
+    let record = runtime
+        .plugin_call(&state.store, &plugin_id)
         .await
         .map_err(plugin_error)?
         .ok_or_else(|| plugin_error(format!("plugin {plugin_id} not found")))?;
@@ -3247,7 +3486,6 @@ pub async fn provider_fetch(
             "plugin {plugin_id} does not handle provider.fetch"
         )));
     }
-    let runtime = state.plugins.read().await;
     if record.manifest.has_permission("session") {
         // The guest selects a connection using bounded metadata. Never copy
         // prompts, images or response chunks through the guest's JSON ABI.
@@ -3475,6 +3713,9 @@ fn protocol_label(protocol: crate::protocol::Protocol) -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) mod runtime_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3528,24 +3769,8 @@ mod tests {
     // A guest that ignores the first result and tries the same capability
     // again. A timeout must trap before the second dispatch.
     fn calling_guest(runtime: &PluginRuntime, request: Value) -> Module {
-        use std::fmt::Write;
-        let bytes = serde_json::to_vec(&request).unwrap();
-        let mut data = String::new();
-        for byte in &bytes {
-            write!(data, "\\{byte:02x}").unwrap();
-        }
-        let wasm = wat::parse_str(format!(
-            r#"(module
-            (import "env" "host_call" (func $call (param i32 i32) (result i64)))
-            (memory (export "memory") 1)
-            (data (i32.const 0) "{data}")
-            (func (export "handle") (param i32 i32) (result i64)
-                (drop (call $call (i32.const 0) (i32.const {len})))
-                (call $call (i32.const 0) (i32.const {len}))))"#,
-            len = bytes.len()
-        ))
-        .unwrap();
-        Module::new(&runtime.engine, wasm).unwrap()
+        let wasm = runtime_tests::host_calls(&[request.clone(), request]);
+        Module::new(&runtime.compiler.engine, wasm).unwrap()
     }
 
     #[test]
@@ -3571,13 +3796,11 @@ mod tests {
             );
             let result = tokio::time::timeout(Duration::from_secs(3), async {
                 let result = runtime
-                    .invoke_using_module(
+                    .with_module((&record).into(), guest, "http.rpc")
+                    .invoke(
                         &store,
                         &KeyStore::testing(),
                         &reqwest::Client::new(),
-                        &record,
-                        guest,
-                        "http.rpc",
                         Value::Null,
                         None,
                         None,
@@ -3635,8 +3858,8 @@ mod tests {
                 "capability":"admin.request", "payload":{"path":"/api/v1/version","method":"GET"}
             }));
             let health = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let invoke = |module| runtime.invoke_using_module(
-                &store, &keys, &http, &record, module, "http.rpc", Value::Null,
+            let invoke = |module| runtime.with_module((&record).into(), module, "http.rpc").invoke(
+                &store, &keys, &http, Value::Null,
                 Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
                 None, Some(health.clone()),
             );
@@ -3674,28 +3897,20 @@ mod tests {
             .await
             .unwrap();
         let mut runtime = PluginRuntime::new().unwrap();
-        let mut record = ui_record("index.html", &[]);
-        record.manifest.permissions = vec!["session".into(), "rpc:write".into()];
+        let mut record = runtime_tests::record("demo", 0, true);
+        record
+            .manifest
+            .permissions
+            .extend(["session".to_owned(), "rpc:write".to_owned()]);
         record.manifest.timeout_ms = 200;
-        runtime.sessions.insert(
-            record.id.clone(),
-            Arc::new(crate::plugin_session::Hub::new(record.sha256.clone())),
-        );
+        store.insert_plugin(&record, false).await.unwrap();
+        runtime.reload(&store).await.unwrap();
         let http = reqwest::Client::new();
         let keys = KeyStore::testing();
         let invoke = |module| {
-            runtime.invoke_using_module(
-                &store,
-                &keys,
-                &http,
-                &record,
-                module,
-                "http.rpc",
-                Value::Null,
-                None,
-                None,
-                None,
-            )
+            runtime
+                .with_module((&record).into(), module, "http.rpc")
+                .invoke(&store, &keys, &http, Value::Null, None, None, None)
         };
         let invalid = calling_guest(&runtime, json!({"capability":"unknown"}));
         assert_eq!(invoke(invalid).await.unwrap()["ok"], false);
@@ -4252,6 +4467,7 @@ mod tests {
             ui_bundle: Value::Object(bundle),
             sha256: String::new(),
             installed_at: String::new(),
+            generation: 0,
             updated_at: String::new(),
         }
     }

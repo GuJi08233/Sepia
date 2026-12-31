@@ -359,10 +359,15 @@ export function PluginsView() {
         return
       }
       if (job?.phase === 'failed') {
-        // An accepted upgrade can still fail if the installed state changes during validation.
-        const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
-        if (current) await requireNewPreview(message)
-        else setInstallFailure(message)
+        const message = t('pluginInstallFailed', { message: job.error })
+        if (job.stored === false) {
+          const previous = `${message} ${t('pluginInstallPreviousKept')}`
+          if (current) await requireNewPreview(previous)
+          else setInstallFailure(previous)
+        } else {
+          setInstallFailure(message)
+          if (job.stored) await refresh(undefined, ['plugins'])
+        }
         return
       }
       let message: TranslationKey = current ? 'pluginUpgraded' : 'pluginInstalled'

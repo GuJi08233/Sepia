@@ -34,11 +34,16 @@ pub fn install_drivers() {
     LazyLock::force(&SQLX_DRIVERS);
 }
 
+#[cfg(test)]
+type PluginSelect = (String, bool);
+
 #[derive(Clone)]
 pub struct DatabasePool {
     pool: AnyPool,
     kind: DatabaseKind,
     maintenance: crate::maintenance::Maintenance,
+    #[cfg(test)]
+    plugin_selects: std::sync::Arc<std::sync::Mutex<Vec<PluginSelect>>>,
 }
 
 impl fmt::Debug for DatabasePool {
@@ -56,7 +61,29 @@ impl DatabasePool {
             pool,
             kind,
             maintenance: Default::default(),
+            #[cfg(test)]
+            plugin_selects: Default::default(),
         }
+    }
+
+    // Capture projection and lookup shape only, never values or arguments.
+    #[cfg(test)]
+    fn record_plugin_select(&self, sql: &str) {
+        if let Some((columns, predicate)) = sql
+            .trim()
+            .strip_prefix("SELECT ")
+            .and_then(|sql| sql.split_once(" FROM plugins "))
+        {
+            self.plugin_selects
+                .lock()
+                .unwrap()
+                .push((columns.to_owned(), predicate.starts_with("WHERE id = ?")));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_plugin_selects(&self) -> Vec<PluginSelect> {
+        std::mem::take(&mut *self.plugin_selects.lock().unwrap())
     }
 
     pub fn kind(&self) -> DatabaseKind {
@@ -487,6 +514,8 @@ impl<'c> Executor<'c> for &'c DatabasePool {
         'c: 'e,
         E: 'q + sqlx::Execute<'q, Any>,
     {
+        #[cfg(test)]
+        self.record_plugin_select(query.sql());
         let sql = translated_sql(query.sql(), self.kind).into_owned();
         let arguments = query.take_arguments();
         let persistent = query.persistent();
@@ -515,6 +544,8 @@ impl<'c> Executor<'c> for &'c DatabasePool {
         'c: 'e,
         E: 'q + sqlx::Execute<'q, Any>,
     {
+        #[cfg(test)]
+        self.record_plugin_select(query.sql());
         let sql = translated_sql(query.sql(), self.kind).into_owned();
         let arguments = query.take_arguments();
         let persistent = query.persistent();

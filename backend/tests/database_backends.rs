@@ -1164,6 +1164,7 @@ async fn backend_contract(backend: Backend) {
         ui_bundle: json!({"entry": "index.html", "title": "Contract"}),
         sha256: "ab".repeat(32),
         installed_at: "2026-01-01T00:00:00Z".into(),
+        generation: 0,
         updated_at: "2026-01-01T00:00:00Z".into(),
     };
     store.insert_plugin(&record, false).await.unwrap();
@@ -1178,6 +1179,7 @@ async fn backend_contract(backend: Backend) {
     assert_eq!(loaded.sha256, record.sha256);
     assert_eq!(loaded.manifest.version, "1.2.3");
     assert!(loaded.enabled);
+    assert_eq!(loaded.generation, 0);
 
     store
         .plugin_kv_set("contract-plugin", "greeting", "こんにちは🌏")
@@ -1245,19 +1247,21 @@ async fn backend_contract(backend: Backend) {
     let disabled = store.plugin("contract-plugin").await.unwrap().unwrap();
     assert!(!disabled.enabled);
     assert_eq!(disabled.status, "disabled");
+    assert_eq!(disabled.generation, 1);
+    store
+        .set_plugin_enabled("contract-plugin", false, "disabled")
+        .await
+        .unwrap();
     store
         .set_plugin_config("contract-plugin", &json!({"changed": true}))
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .plugin("contract-plugin")
-            .await
-            .unwrap()
-            .unwrap()
-            .config,
-        json!({"changed": true})
-    );
+    let edited = store.plugin("contract-plugin").await.unwrap().unwrap();
+    assert_eq!(edited.config, json!({"changed": true}));
+    assert_eq!(edited.generation, disabled.generation);
+    store.insert_plugin(&edited, true).await.unwrap();
+    let replaced = store.plugin("contract-plugin").await.unwrap().unwrap();
+    assert_eq!(replaced.generation, edited.generation + 1);
     store.delete_plugin("contract-plugin").await.unwrap();
     assert!(store.plugin("contract-plugin").await.unwrap().is_none());
 

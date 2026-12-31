@@ -4301,7 +4301,7 @@ async fn preview_plugin(multipart: axum::extract::Multipart) -> Response {
 
 // Legacy clients may omit the entire review. With a reviewed candidate,
 // omitting both installed fields means the console saw a fresh install.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct PluginReview {
     reviewed_version: Option<String>,
     reviewed_sha256: Option<String>,
@@ -4355,7 +4355,7 @@ async fn install_plugin(
     // Compiling the module, a `plugin.migrate` hook and the runtime reload
     // take as long as the WASM does; they run as a job (no cancellation, see
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
-    let job = match crate::plugin_install::start_install(&state, parsed, installed).await {
+    let job = match crate::plugin_install::start_install_reviewed(&state, parsed, installed).await {
         Ok(job) => job,
         Err(crate::plugin_install::InstallRefusal::ReviewChanged) => return stale_plugin_review(),
         Err(crate::plugin_install::InstallRefusal::Busy) => {
@@ -4396,6 +4396,62 @@ async fn plugin_install_status(
     Json(job.map(|job| job.snapshot())).into_response()
 }
 
+fn plugin_change_error(refusal: crate::plugin_install::InstallRefusal) -> Response {
+    use crate::plugin_install::InstallRefusal;
+    match refusal {
+        InstallRefusal::Busy => error(StatusCode::CONFLICT, "plugin is busy"),
+        InstallRefusal::ReviewChanged => stale_plugin_review(),
+        InstallRefusal::Rejected(message) => error(StatusCode::BAD_REQUEST, message),
+        InstallRefusal::Unavailable(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+fn plugin_reload_error(failure: crate::plugin::ReloadError) -> Response {
+    use crate::plugin::ReloadError;
+    match failure {
+        ReloadError::Stale => error(StatusCode::CONFLICT, failure.to_string()),
+        ReloadError::InvalidModule => error(StatusCode::UNPROCESSABLE_ENTITY, failure.to_string()),
+        ReloadError::Retire(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin runtime published but session cleanup failed",
+        ),
+        ReloadError::Store(_) | ReloadError::Worker(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin state stored but runtime reload failed",
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct PluginChangePublished;
+
+// Once the first UPDATE is submitted, disconnecting must not cancel the
+// publication, session retirement, final delete or replica notification.
+// Err is a refusal before storage. A stored change also needs announcing
+// when the subsequent runtime reload fails.
+async fn finish_plugin_change(
+    state: AppState,
+    slot: crate::plugin_install::PluginChange,
+    change: impl Future<Output = Result<Response, Response>> + Send + 'static,
+) -> Response {
+    let activity = state.maintenance().track();
+    tokio::spawn(async move {
+        let _activity = activity;
+        // The request can go away while publication or notification waits.
+        let _slot = slot;
+        match change.await {
+            Err(refusal) => refusal,
+            Ok(mut response) => {
+                announce_mutation(&state, &["plugins"]).await;
+                response.extensions_mut().insert(PluginChangePublished);
+                response
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "plugin change failed"))
+}
+
 async fn set_plugin_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -4406,42 +4462,93 @@ async fn set_plugin_enabled(
         .get("enabled")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let Some(record) = state.store.plugin(&id).await.ok().flatten() else {
-        return error(StatusCode::NOT_FOUND, "plugin not found");
+    let slot = match state.plugin_install_jobs.try_change(&id) {
+        Ok(slot) => slot,
+        Err(refusal) => return plugin_change_error(refusal),
     };
-    if record.status == "uninstalling" {
+    let lease = crate::plugin::ReloadLease::for_change(&state.plugins).await;
+    // Pairing may have completed since the request passed the role middleware.
+    if state.store.site_role().await == crate::replication::SiteRole::Replica {
+        return crate::replication::replica_readonly_response();
+    }
+    let (record, status) = match state.store.plugin_call_with_status(&id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "plugin not found"),
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    if status == "uninstalling" {
         return error(StatusCode::CONFLICT, "plugin is uninstalling");
     }
-    let status = if enabled { "enabled" } else { "disabled" };
-    if enabled && !review.matches(&record.version, &record.sha256) {
+    if enabled && !review.matches(&record.manifest.version, &record.sha256) {
         return stale_plugin_review();
     }
-    if enabled && review.reviewed_sha256.is_some() {
-        match state
-            .store
-            .enable_reviewed_plugin(&id, &record.sha256)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return stale_plugin_review(),
-            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    finish_plugin_change(state.clone(), slot, async move {
+        let status = if enabled { "enabled" } else { "disabled" };
+        let reviewed = enabled && review.reviewed_sha256.is_some();
+        let revision = match if reviewed {
+            state
+                .store
+                .update_reviewed_plugin_enabled(&id, &record.sha256)
+                .await
+        } else {
+            state
+                .store
+                .update_plugin_enabled(&id, enabled, status)
+                .await
+        } {
+            Ok(Some(revision)) => revision,
+            Ok(None) if reviewed => return Err(stale_plugin_review()),
+            Ok(None) => return Err(plugin_write_missed(&state, StatusCode::CONFLICT).await),
+            Err(message) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, message)),
+        };
+        let published = if enabled {
+            lease
+                .publish(&state.store, Some((&id, &record.sha256, true)))
+                .await
+        } else {
+            lease.publish_revocation(&state.store, &id).await
+        };
+        if let Err(failure) = published {
+            return Ok(plugin_reload_error(failure));
         }
-    } else if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
+        notify_plugin_change(&state, record, enabled, &revision).await;
+        Ok(StatusCode::OK.into_response())
+    })
+    .await
+}
+
+async fn notify_plugin_change(
+    state: &AppState,
+    mut record: crate::store::PluginCall,
+    enabled: bool,
+    revision: &str,
+) {
     let event = if enabled {
         "plugin.enabled"
     } else {
         "plugin.disabled"
     };
     if record.enabled != enabled && record.manifest.has_event(event) {
+        let selection = crate::plugin::host_http_client(state).await;
         let runtime = state.plugins.read().await;
-        let selection = crate::plugin::host_http_client(&state).await;
+        // Retirement releases both publication guards. Another toggle or even
+        // a reinstall of the same package may have finished in the meantime.
+        // A config edit can also have committed between the initial lookup
+        // and the toggle. Pin the config and generation of this transition.
+        (record.config, record.generation) = match state
+            .store
+            .plugin_transition(&record, enabled, revision)
+            .await
+        {
+            Ok(Some(transition)) => transition,
+            Ok(None) => return,
+            Err(message) => {
+                eprintln!("plugin {} {event} lookup failed: {message}", record.id);
+                return;
+            }
+        };
         if let Err(message) = crate::plugin::invoke_with_selection(
-            &state,
+            state,
             &runtime,
             &selection,
             &record,
@@ -4451,10 +4558,18 @@ async fn set_plugin_enabled(
         )
         .await
         {
-            eprintln!("plugin {id} {event} failed: {message}");
+            eprintln!("plugin {} {event} failed: {message}", record.id);
         }
     }
-    StatusCode::OK.into_response()
+}
+async fn plugin_write_missed(state: &AppState, status: StatusCode) -> Response {
+    if state.store.site_role().await == crate::replication::SiteRole::Replica {
+        crate::replication::replica_readonly_response()
+    } else if status == StatusCode::NOT_FOUND {
+        error(status, "plugin not found")
+    } else {
+        error(status, "plugin changed during update")
+    }
 }
 async fn set_plugin_config(
     State(state): State<AppState>,
@@ -4464,26 +4579,47 @@ async fn set_plugin_config(
     if !config.is_object() {
         return error(StatusCode::BAD_REQUEST, "config must be an object");
     }
-    if let Err(message) = state.store.set_plugin_config(&id, &config).await {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    StatusCode::OK.into_response()
+    let slot = match state.plugin_install_jobs.try_change(&id) {
+        Ok(slot) => slot,
+        Err(refusal) => return plugin_change_error(refusal),
+    };
+    finish_plugin_change(state.clone(), slot, async move {
+        state
+            .store
+            .set_plugin_config(&id, &config)
+            .await
+            .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+        Ok(StatusCode::OK.into_response())
+    })
+    .await
 }
 async fn delete_plugin(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Err(message) = state
-        .store
-        .set_plugin_enabled(&id, false, "uninstalling")
-        .await
-    {
-        return error(StatusCode::BAD_REQUEST, message);
+    let slot = match state.plugin_install_jobs.try_change(&id) {
+        Ok(slot) => slot,
+        Err(refusal) => return plugin_change_error(refusal),
+    };
+    let lease = crate::plugin::ReloadLease::for_change(&state.plugins).await;
+    if state.store.site_role().await == crate::replication::SiteRole::Replica {
+        return crate::replication::replica_readonly_response();
     }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
-    if let Err(message) = state.store.delete_plugin(&id).await {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    StatusCode::OK.into_response()
+    finish_plugin_change(state.clone(), slot, async move {
+        let revision = match state.store.mark_plugin_uninstalling(&id).await {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return Err(plugin_write_missed(&state, StatusCode::NOT_FOUND).await),
+            Err(message) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, message)),
+        };
+        if let Err(failure) = lease.publish_revocation(&state.store, &id).await {
+            return Ok(plugin_reload_error(failure));
+        }
+        Ok(
+            match state.store.finish_plugin_uninstall(&id, &revision).await {
+                Ok(true) => StatusCode::OK.into_response(),
+                Ok(false) => error(StatusCode::CONFLICT, "plugin changed during uninstall"),
+                Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+            },
+        )
+    })
+    .await
 }
 async fn plugin_ui_bundle(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(record) = state.store.plugin(&id).await.ok().flatten() else {
@@ -4527,7 +4663,26 @@ async fn plugin_rpc(
     {
         return error(StatusCode::BAD_REQUEST, "invalid plugin RPC path");
     }
-    let Some(record) = state.store.plugin(&id).await.ok().flatten() else {
+    // Never queue behind another RPC under the runtime lock. That RPC may
+    // be waiting for a site change whose publisher needs the writer.
+    let mut runtime = state.plugins.read().await;
+    let session = runtime.sessions.get(&id).cloned();
+    let _serial = if let Some(hub) = &session {
+        drop(runtime);
+        let serial = hub.rpc.lock().await;
+        runtime = state.plugins.read().await;
+        if !runtime
+            .sessions
+            .get(&id)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, hub))
+        {
+            return error(StatusCode::CONFLICT, "plugin session changed");
+        }
+        Some(serial)
+    } else {
+        None
+    };
+    let Some(record) = runtime.plugin_call(&state.store, &id).await.ok().flatten() else {
         return error(StatusCode::NOT_FOUND, "plugin not found");
     };
     if !record.enabled {
@@ -4536,6 +4691,11 @@ async fn plugin_rpc(
     if !record.manifest.has_event("http.rpc") {
         return error(StatusCode::FORBIDDEN, "plugin does not expose rpc");
     }
+    let invocation = match runtime.invocation((&record).into(), "http.rpc") {
+        Ok(invocation) => invocation,
+        Err(message) => return error(StatusCode::BAD_GATEWAY, message),
+    };
+    drop(runtime);
     // An admin-authenticated RPC may borrow the invoking session so a plugin
     // with the `admin` permission can drive the management API (e.g. imports).
     let admin = if record.manifest.has_permission("admin") {
@@ -4568,12 +4728,6 @@ async fn plugin_rpc(
     } else {
         None
     };
-    let runtime = state.plugins.read().await;
-    let session = runtime.sessions.get(&id);
-    let _serial = match session {
-        Some(hub) => Some(hub.rpc.lock().await),
-        None => None,
-    };
     let mut payload = json!({"path": path, "body": input});
     if session.is_some() {
         let scheme = if state.secure_cookie
@@ -4594,10 +4748,9 @@ async fn plugin_rpc(
         }
     }
     let selection = crate::plugin::host_http_client(&state).await;
-    match crate::plugin::invoke_with_selection(
-        &state, &runtime, &selection, &record, "http.rpc", payload, admin,
-    )
-    .await
+    match invocation
+        .invoke_with_selection(&state, &selection, payload, admin)
+        .await
     {
         Ok(value) => ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
@@ -4681,17 +4834,25 @@ async fn publish_mutation(
     let path = raw.strip_prefix("/api/v1").unwrap_or(&raw);
     if method != axum::http::Method::GET
         && response.status().is_success()
+        && response
+            .extensions()
+            .get::<PluginChangePublished>()
+            .is_none()
         && let Some(domains) = mutation_domains(path, &method)
     {
-        state.store.notify_replicas().await;
-        // An entry with no console domain (the AI service pool) changes
-        // nothing an open console re-reads; an empty list would mean
-        // "refresh everything".
-        if !domains.is_empty() {
-            state.events.publish(domains);
-        }
+        announce_mutation(&state, domains).await;
     }
     response
+}
+
+async fn announce_mutation(state: &AppState, domains: &[&'static str]) {
+    state.store.notify_replicas().await;
+    // An entry with no console domain (the AI service pool) changes
+    // nothing an open console re-reads; an empty list would mean
+    // "refresh everything".
+    if !domains.is_empty() {
+        state.events.publish(domains);
+    }
 }
 
 /// Server-Sent Events stream of workspace change hints (`{domains:[...]}`).
@@ -5264,6 +5425,521 @@ async fn cancel_proxy_subscription_refresh(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+    use crate::plugin::runtime_tests::{fixture, host_calls, record};
+
+    #[tokio::test]
+    async fn trailing_spaces_cannot_claim_a_second_plugin_change_slot() {
+        use crate::plugin_install::InstallRefusal;
+        let (_dir, state) = fixture().await;
+        let jobs = &state.plugin_install_jobs;
+        let _slot = jobs.try_change("live").unwrap();
+        assert!(matches!(jobs.try_change("live"), Err(InstallRefusal::Busy)));
+        assert!(matches!(
+            jobs.try_change("live "),
+            Err(InstallRefusal::Rejected(_))
+        ));
+
+        let path = || Path("live ".to_owned());
+        let input = || State(state.clone());
+        for response in [
+            set_plugin_config(input(), path(), Json(json!({"edit":1}))).await,
+            set_plugin_enabled(
+                input(),
+                path(),
+                Query(PluginReview::default()),
+                Json(json!({"enabled":false})),
+            )
+            .await,
+            delete_plugin(input(), path()).await,
+        ] {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["error"]["message"], "invalid plugin id");
+        }
+        assert!(state.store.pool.take_plugin_selects().is_empty());
+        assert!(matches!(jobs.try_change("live"), Err(InstallRefusal::Busy)));
+    }
+
+    #[tokio::test]
+    async fn rpc_resuming_after_reinstall_cannot_access_the_new_installations_data() {
+        use crate::plugin::reload_shared;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut live = record("live", 0, true);
+        // This guest deliberately waits through an uninstall and a reload.
+        live.manifest.timeout_ms = crate::plugin::MAX_TIMEOUT_MS;
+        live.manifest
+            .permissions
+            .extend(["http".to_owned(), "kv".to_owned()]);
+        live.manifest.http_origins.push(origin.clone());
+        live.wasm = host_calls(&[
+            json!({"capability":"http.request","payload":{"url":origin}}),
+            json!({"capability":"kv.set","payload":{"key":"added","value":1}}),
+            json!({"capability":"kv.delete","payload":{"key":"keep"}}),
+            json!({"capability":"kv.get","payload":{"key":"keep"}}),
+        ]);
+        store.insert_plugin(&live, false).await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        let rpc = tokio::spawn(plugin_rpc(
+            State(state.clone()),
+            Path(("live".into(), "echo".into())),
+            HeaderMap::new(),
+            Json(json!({})),
+        ));
+        let limit = Duration::from_secs(5);
+        let (connection, _) = timeout(limit, listener.accept()).await.unwrap().unwrap();
+        let removed = timeout(
+            limit,
+            delete_plugin(State(state.clone()), Path("live".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed.status(), StatusCode::OK);
+        live.installed_at = "reinstalled".into();
+        store.insert_plugin(&live, false).await.unwrap();
+        store.plugin_kv_set("live", "keep", "new").await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        // The guest ignores the HTTP result and resumes its storage calls.
+        drop(listener);
+        drop(connection);
+        let response = timeout(limit, rpc).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(store.plugin_kv_keys("live").await.unwrap(), ["keep"]);
+    }
+
+    #[tokio::test]
+    async fn running_and_queued_rpc_leave_the_runtime_writer_free() {
+        use crate::plugin::{ReloadLease, reload_shared};
+        use std::time::Duration;
+
+        let (_dir, state) = fixture().await;
+        let mut live = record("live", 0, true);
+        live.manifest.timeout_ms = crate::plugin::MAX_TIMEOUT_MS;
+        live.manifest.permissions.extend([
+            "session".to_owned(),
+            "kv".to_owned(),
+            "admin".to_owned(),
+        ]);
+        live.wasm = host_calls(&[
+            json!({"capability":"kv.set","payload":{"key":"entered","value":1}}),
+            json!({"capability":"session.list"}),
+        ]);
+        state.store.insert_plugin(&live, false).await.unwrap();
+        reload_shared(&state.plugins, &state.store).await.unwrap();
+        let hub = state.plugins.read().await.sessions["live"].clone();
+        let blocked = hub.block_close().await;
+        let lease = ReloadLease::for_change(&state.plugins).await;
+        let rpc = || {
+            plugin_rpc(
+                State(state.clone()),
+                Path(("live".into(), "echo".into())),
+                HeaderMap::new(),
+                Json(json!({})),
+            )
+        };
+        let first = tokio::spawn(rpc());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state
+                .store
+                .plugin_kv_get("live", "entered")
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(hub.rpc.try_lock().is_err());
+        let second = rpc();
+        tokio::pin!(second);
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        // Publication must release the sync turn even while the guest waits
+        // for a host call and a second request waits for the serial slot.
+        tokio::time::timeout(Duration::from_secs(5), lease.publish(&state.store, None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.is_finished());
+        drop(blocked);
+        assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(second.await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn revocation_survives_disconnect_and_unrelated_reload_failure() {
+        use crate::plugin::{reload_shared, runtime_tests::pause_next_compile};
+        use std::time::Duration;
+
+        for (delete, broken) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_dir, state) = fixture().await;
+            let store = &state.store;
+            let mut live = record("live", 0, true);
+            live.manifest
+                .permissions
+                .extend(["session".to_owned(), "kv".to_owned()]);
+            live.wasm = host_calls(&[
+                json!({"capability":"kv.set","payload":{"key":"disabled","value":1}}),
+            ]);
+            store.insert_plugin(&live, false).await.unwrap();
+            store
+                .insert_plugin(&record("other", 0, true), false)
+                .await
+                .unwrap();
+            reload_shared(&state.plugins, store).await.unwrap();
+            store
+                .set_plugin_config("live", &json!({"revision":2}))
+                .await
+                .unwrap();
+            if broken {
+                sqlx::query("UPDATE plugins SET manifest = 'invalid-json' WHERE id = 'other'")
+                    .execute(&store.pool)
+                    .await
+                    .unwrap();
+            }
+            let (release, compiling) = pause_next_compile(&state).await;
+            let task = if delete {
+                tokio::spawn(delete_plugin(State(state.clone()), Path("live".into())))
+            } else {
+                tokio::spawn(set_plugin_enabled(
+                    State(state.clone()),
+                    Path("live".into()),
+                    Query(PluginReview::default()),
+                    Json(json!({"enabled":false})),
+                ))
+            };
+            if broken {
+                assert_eq!(
+                    task.await.unwrap().status(),
+                    StatusCode::INTERNAL_SERVER_ERROR
+                );
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), compiling)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+                // The detached change still owns this ID. A concurrent PUT
+                // cannot overwrite its revision and suppress plugin.disabled.
+                for (id, expected) in [("live", StatusCode::CONFLICT), ("other", StatusCode::OK)] {
+                    let response = set_plugin_config(
+                        State(state.clone()),
+                        Path(id.into()),
+                        Json(json!({"revision":3})),
+                    )
+                    .await;
+                    assert_eq!(response.status(), expected);
+                }
+                let runtime = state.plugins.read().await;
+                assert!(runtime.sessions.contains_key("live"));
+                let call = runtime.plugin_call(store, "live").await.unwrap();
+                if delete {
+                    assert!(call.is_none());
+                } else {
+                    let call = call.unwrap();
+                    assert!(!call.enabled);
+                    assert_eq!(call.config["revision"], 2);
+                }
+                drop(runtime);
+                release.send(()).unwrap();
+            }
+            let _drained = state
+                .maintenance()
+                .enter(Duration::from_secs(5))
+                .await
+                .unwrap();
+            if !broken && !delete {
+                assert_eq!(store.plugin_kv_keys("live").await.unwrap(), ["disabled"]);
+            }
+            assert!(state.plugin_install_jobs.try_change("live").is_ok());
+            let runtime = state.plugins.read().await;
+            assert!(!runtime.sessions.contains_key("live"));
+            assert!(
+                !runtime
+                    .plugin_call(store, "live")
+                    .await
+                    .unwrap()
+                    .is_some_and(|call| call.enabled)
+            );
+            assert_eq!(
+                store.plugin("live").await.unwrap().is_none(),
+                delete && !broken
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_writes_recheck_the_role_after_pairing() {
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        store
+            .insert_plugin(&record("live", 0, true), false)
+            .await
+            .unwrap();
+        store
+            .insert_plugin(&record("old", 0, true), false)
+            .await
+            .unwrap();
+        let revision = store
+            .mark_plugin_uninstalling("old")
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("INSERT INTO site_replication (id, site_role) VALUES (1, 'replica') ON CONFLICT (id) DO UPDATE SET site_role = 'replica'")
+            .execute(&store.pool).await.unwrap();
+        let readonly = crate::replication::replica_readonly_response().status();
+        let toggle = set_plugin_enabled(
+            State(state.clone()),
+            Path("live".into()),
+            Query(PluginReview::default()),
+            Json(json!({"enabled":false})),
+        )
+        .await;
+        assert_eq!(toggle.status(), readonly);
+        let delete = delete_plugin(State(state.clone()), Path("live".into())).await;
+        assert_eq!(delete.status(), readonly);
+        // Pairing can commit even after both handlers passed their role check.
+        assert!(
+            store
+                .set_plugin_enabled("live", false, "disabled")
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .mark_plugin_uninstalling("live")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .set_plugin_config("live", &json!({"revision":2}))
+                .await
+                .is_err()
+        );
+        assert!(
+            !store
+                .finish_plugin_uninstall("old", &revision)
+                .await
+                .unwrap()
+        );
+        assert!(store.plugin("live").await.unwrap().unwrap().enabled);
+        assert!(store.plugin("old").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn delayed_disable_skips_a_reinstalled_or_retoggled_plugin() {
+        use crate::plugin::reload_shared;
+        use std::time::Duration;
+
+        for change in ["unchanged", "reinstalled", "retoggled"] {
+            let (_dir, state) = fixture().await;
+            let store = &state.store;
+            let mut live = record("live", 0, true);
+            live.manifest
+                .permissions
+                .extend(["session".to_owned(), "kv".to_owned()]);
+            live.wasm = host_calls(&[
+                json!({"capability":"kv.set","payload":{"key":"event","value":"ran"}}),
+            ]);
+            store.insert_plugin(&live, false).await.unwrap();
+            reload_shared(&state.plugins, store).await.unwrap();
+            let hub = state.plugins.read().await.sessions["live"].clone();
+            let blocked = hub.block_close().await;
+            let first = tokio::spawn(set_plugin_enabled(
+                State(state.clone()),
+                Path("live".into()),
+                Query(PluginReview::default()),
+                Json(json!({"enabled":false})),
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state.plugins.read().await.sessions.contains_key("live") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if change == "reinstalled" {
+                assert_eq!(
+                    delete_plugin(State(state.clone()), Path("live".into()))
+                        .await
+                        .status(),
+                    StatusCode::CONFLICT
+                );
+                // A snapshot can still replace the row outside local admission.
+                store.delete_plugin("live").await.unwrap();
+                live.installed_at = "new".into();
+                live.enabled = false;
+                live.status = "disabled".into();
+                store.insert_plugin(&live, false).await.unwrap();
+            } else if change == "retoggled" {
+                store
+                    .set_plugin_enabled("live", true, "enabled")
+                    .await
+                    .unwrap();
+                store
+                    .set_plugin_enabled("live", false, "disabled")
+                    .await
+                    .unwrap();
+            }
+            reload_shared(&state.plugins, store).await.unwrap();
+            drop(blocked);
+            assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(
+                store
+                    .plugin_kv_get("live", "event")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                (change == "unchanged").then_some("ran"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_uninstall_cannot_delete_a_reinstall() {
+        use crate::plugin::reload_shared;
+        use std::time::Duration;
+
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let mut plugin = record("live", 0, true);
+        plugin.manifest.permissions.push("session".into());
+        store.insert_plugin(&plugin, false).await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        let hub = state.plugins.read().await.sessions["live"].clone();
+        let blocked = hub.block_close().await;
+        let first = tokio::spawn(delete_plugin(State(state.clone()), Path("live".into())));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.plugins.read().await.sessions.contains_key("live") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!first.is_finished());
+        assert!(store.set_plugin_config("live", &json!({})).await.is_err());
+        let retry = delete_plugin(State(state.clone()), Path("live".into())).await;
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        // Simulate a replica replacement independently of the local slot.
+        store.delete_plugin("live").await.unwrap();
+        store.insert_plugin(&plugin, false).await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        drop(blocked);
+        assert_eq!(first.await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(store.plugin("live").await.unwrap().unwrap().enabled);
+        assert!(state.plugins.read().await.sessions.contains_key("live"));
+
+        // Even another uninstall of the very same package has its own revision.
+        let old = store
+            .mark_plugin_uninstalling("live")
+            .await
+            .unwrap()
+            .unwrap();
+        let new = store
+            .mark_plugin_uninstalling("live")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!store.finish_plugin_uninstall("live", &old).await.unwrap());
+        assert!(store.finish_plugin_uninstall("live", &new).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn toggle_ignores_broken_ui_and_reads_only_lifecycle_fields() {
+        let (_dir, state) = fixture().await;
+        let live = record("live", 0, false);
+        state.store.insert_plugin(&live, false).await.unwrap();
+        sqlx::query("UPDATE plugins SET ui_bundle = 'invalid-json' WHERE id = 'live'")
+            .execute(&state.store.pool)
+            .await
+            .unwrap();
+        let review = PluginReview {
+            reviewed_version: Some(live.version),
+            reviewed_sha256: Some(live.sha256),
+            ..Default::default()
+        };
+        for (enabled, review) in [(true, review), (false, PluginReview::default())] {
+            let response = set_plugin_enabled(
+                State(state.clone()),
+                Path("live".into()),
+                Query(review),
+                Json(json!({"enabled":enabled})),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let reads = state.store.pool.take_plugin_selects();
+            assert_eq!(
+                reads[0],
+                (
+                    "id, enabled, manifest, config, sha256, installed_at, generation, status"
+                        .into(),
+                    true
+                )
+            );
+            assert!(
+                reads
+                    .iter()
+                    .all(|(columns, _)| !columns.contains("ui_bundle"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_rpc_and_invalid_enable() {
+        let (_dir, state) = fixture().await;
+        let mut plugin = record("broken", 0, false);
+        plugin.wasm.clear();
+        state.store.insert_plugin(&plugin, false).await.unwrap();
+        let response = plugin_rpc(
+            State(state.clone()),
+            Path((plugin.id.clone(), "echo".into())),
+            HeaderMap::new(),
+            Json(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            state.store.pool.take_plugin_selects(),
+            [(
+                "id, enabled, manifest, config, sha256, installed_at, generation, status".into(),
+                true
+            )]
+        );
+
+        let response = set_plugin_enabled(
+            State(state.clone()),
+            Path(plugin.id.clone()),
+            Query(PluginReview::default()),
+            Json(json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let isolated = state.store.plugin(&plugin.id).await.unwrap().unwrap();
+        assert!(!isolated.enabled);
+        assert_eq!(isolated.status, "error");
     }
 }
 

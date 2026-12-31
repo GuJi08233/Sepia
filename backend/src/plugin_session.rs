@@ -329,15 +329,19 @@ async fn serve(
 /// shared by different plugins, gateway instances or replacement packages.
 pub(crate) struct Hub {
     pub sha256: String,
+    pub installed_at: String,
+    pub generation: i64,
     pub rpc: Mutex<()>,
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     credentials: Mutex<()>,
     handshakes: Arc<Semaphore>,
 }
 impl Hub {
-    pub fn new(sha256: String) -> Self {
+    pub fn new(call: &crate::store::PluginCall) -> Self {
         Self {
-            sha256,
+            sha256: call.sha256.clone(),
+            installed_at: call.installed_at.clone(),
+            generation: call.generation,
             rpc: Mutex::new(()),
             peers: Mutex::default(),
             credentials: Mutex::new(()),
@@ -349,11 +353,15 @@ impl Hub {
             peer.stop.send_replace(true);
         }
     }
+    #[cfg(test)]
+    pub(crate) async fn block_close(&self) -> impl Drop + '_ {
+        self.peers.lock().await
+    }
     pub async fn capability(
         &self,
         store: &Store,
         keys: &KeyStore,
-        plugin: &str,
+        owner: &crate::store::PluginOwner,
         op: &str,
         payload: Value,
         write: bool,
@@ -376,27 +384,31 @@ impl Hub {
             .ok_or("invalid session id")?;
         let key = format!("session:{id}");
         let _guard = self.credentials.lock().await;
+        let mut tx = owner.lock(store).await.map_err(|error| match error {
+            crate::store::PluginLockError::Changed => error.to_string(),
+            crate::store::PluginLockError::Storage(_) => STORAGE_UNAVAILABLE.into(),
+        })?;
+        let data = owner.data(&mut tx);
         let out = match op {
             "session.issue" => {
                 let token = format!("{id}.{}", hex::encode(rand::random::<[u8; 32]>()));
                 let lease = SessionLeaseV1::issue(Utc::now(), payload.get("ttl_seconds"), &token)?;
                 let saved = serde_json::to_string(&lease).map_err(|_| STORAGE_UNAVAILABLE)?;
                 let (nonce, secret) = keys.encrypt(&saved).map_err(|_| STORAGE_UNAVAILABLE)?;
-                store
-                    .plugin_secret_set(plugin, &key, &nonce, &secret)
+                data.secret_set(&key, &nonce, &secret)
                     .await
                     .map_err(|_| STORAGE_UNAVAILABLE)?;
                 json!({"token":token, "expires_at":lease.expires_at})
             }
             "session.revoke" => {
-                store
-                    .plugin_secret_delete(plugin, &key)
+                data.secret_delete(&key)
                     .await
                     .map_err(|_| STORAGE_UNAVAILABLE)?;
                 json!({})
             }
             _ => return Err("unknown session capability".into()),
         };
+        tx.commit().await.map_err(|_| STORAGE_UNAVAILABLE)?;
         if let Some(peer) = self.peers.lock().await.remove(id) {
             peer.stop.send_replace(true);
         }
@@ -666,7 +678,7 @@ async fn notify(state: &AppState, plugin: &str, hub: &Arc<Hub>, event: &str, id:
     {
         return;
     }
-    let Ok(Some(record)) = state.store.plugin(plugin).await else {
+    let Ok(Some(record)) = runtime.plugin_call(&state.store, plugin).await else {
         return;
     };
     if record.enabled && record.manifest.has_event(event) {
@@ -691,63 +703,178 @@ async fn notify(state: &AppState, plugin: &str, hub: &Arc<Hub>, event: &str, id:
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stale_revoke_after_disable_enable_leaves_current_credentials_and_peer_intact() {
+        use crate::plugin::{
+            reload_shared,
+            runtime_tests::{fixture, host_calls, record},
+        };
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let id = "a".repeat(32);
+        let key = format!("session:{id}");
+        let mut live = record("live", 0, true);
+        live.manifest
+            .permissions
+            .extend(["session".to_owned(), "rpc:write".to_owned()]);
+        live.wasm = host_calls(&[json!({"capability":"session.revoke","payload":{"id":id}})]);
+        store.insert_plugin(&live, false).await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        let runtime = state.plugins.read().await;
+        let old = runtime.sessions["live"].clone();
+        let call = runtime.plugin_call(store, "live").await.unwrap().unwrap();
+        let rpc = runtime.invocation((&call).into(), "http.rpc").unwrap();
+        drop(runtime);
+
+        for (enabled, status) in [(false, "disabled"), (true, "enabled")] {
+            store
+                .set_plugin_enabled("live", enabled, status)
+                .await
+                .unwrap();
+            reload_shared(&state.plugins, store).await.unwrap();
+        }
+        let current = state.plugins.read().await.sessions["live"].clone();
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert_eq!(current.generation, old.generation + 2);
+        store
+            .plugin_secret_set("live", &key, "n", "current")
+            .await
+            .unwrap();
+        let (peer, _jobs) = Peer::new(1, MAX_BODY);
+        let stopped = peer.stop.subscribe();
+        current.peers.lock().await.insert(id, peer);
+
+        let result = rpc
+            .invoke_with_selection(
+                &state,
+                &crate::proxy::Selection::direct(state.http()),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["error"], "plugin changed during invocation");
+        assert_eq!(
+            store.plugin_secret_get("live", &key).await.unwrap(),
+            Some(("n".into(), "current".into()))
+        );
+        assert!(!*stopped.borrow());
+    }
+
+    #[tokio::test]
+    async fn reload_retire_allows_new_readers() {
+        use crate::plugin::{
+            ReloadLease, reload_shared,
+            runtime_tests::{fixture, record, spawn_reload},
+        };
+        let (_dir, state) = fixture().await;
+        let store = &state.store;
+        let mut plugin = record("live", 0, true);
+        plugin.manifest.permissions.push("session".into());
+        plugin.manifest.events.push("session.disconnected".into());
+        store.insert_plugin(&plugin, false).await.unwrap();
+        reload_shared(&state.plugins, store).await.unwrap();
+        let old = state.plugins.read().await.sessions["live"].clone();
+        let (peer, _jobs) = Peer::new(1, MAX_BODY);
+        let mut stopped = peer.stop.subscribe();
+        old.peers.lock().await.insert("peer".into(), peer);
+        reload_shared(&state.plugins, store).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &old,
+            &state.plugins.read().await.sessions["live"]
+        ));
+        assert!(!*stopped.borrow());
+
+        // Block close on the old peer map. A new reader and publisher must
+        // still be able to run, and a late notification must be ignored.
+        let peers = old.peers.lock().await;
+        plugin.sha256 = "replacement".into();
+        store.insert_plugin(&plugin, true).await.unwrap();
+        let publishing = spawn_reload(&state);
+        let new = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let hub = state.plugins.read().await.sessions["live"].clone();
+                if !Arc::ptr_eq(&hub, &old) {
+                    return hub;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(new.sha256, plugin.sha256);
+        assert!(!publishing.is_finished());
+        let lease =
+            tokio::time::timeout(Duration::from_secs(5), ReloadLease::acquire(&state.plugins))
+                .await
+                .unwrap();
+        store.pool.take_plugin_selects();
+        notify(&state, "live", &old, "session.disconnected", "peer").await;
+        assert!(store.pool.take_plugin_selects().is_empty());
+        notify(&state, "live", &new, "session.disconnected", "peer").await;
+        assert_eq!(
+            store.pool.take_plugin_selects(),
+            [("enabled, config".into(), true)]
+        );
+
+        // Even if the request goes away after publication, cleanup completes.
+        publishing.abort();
+        drop(peers);
+        tokio::time::timeout(Duration::from_secs(5), stopped.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(*stopped.borrow());
+        assert!(old.peers.lock().await.is_empty());
+        let (peer, _jobs) = Peer::new(1, MAX_BODY);
+        let stopped = peer.stop.subscribe();
+        new.peers.lock().await.insert("peer".into(), peer);
+        store
+            .set_plugin_enabled("live", false, "uninstalling")
+            .await
+            .unwrap();
+        lease.publish(store, None).await.unwrap();
+        assert!(*stopped.borrow());
+        assert!(state.plugins.read().await.sessions.is_empty());
+    }
+
     const PLUGIN: &str = "demo";
 
     async fn load_installation(store: Store) -> (AppState, Arc<Hub>) {
         let state = AppState::for_testing(store).await;
-        state
-            .plugins
-            .write()
-            .await
-            .reload(&state.store)
+        crate::plugin::reload_shared(&state.plugins, &state.store)
             .await
             .unwrap();
         let hub = state.plugins.read().await.sessions[PLUGIN].clone();
         (state, hub)
     }
 
-    async fn installation(dir: &tempfile::TempDir) -> (AppState, Arc<Hub>, String) {
+    async fn installation(
+        dir: &tempfile::TempDir,
+    ) -> (AppState, Arc<Hub>, String, crate::store::PluginOwner) {
         let store = Store::connect(&dir.path().join("sessions.db"))
             .await
             .unwrap();
-        let now = Utc::now().to_rfc3339();
-        let manifest: crate::plugin::Manifest = serde_json::from_value(json!({
-            "id": PLUGIN, "name": "Demo", "version": "1.0.0", "permissions": ["session"]
-        }))
-        .unwrap();
-        store
-            .insert_plugin(
-                &crate::store::PluginRecord {
-                    id: PLUGIN.into(),
-                    name: manifest.name.clone(),
-                    version: manifest.version.clone(),
-                    manifest,
-                    enabled: true,
-                    status: "enabled".into(),
-                    config: json!({}),
-                    wasm: b"\0asm\x01\0\0\0".to_vec(),
-                    ui_bundle: json!({}),
-                    sha256: String::new(),
-                    installed_at: now.clone(),
-                    updated_at: now,
-                },
-                false,
-            )
-            .await
-            .unwrap();
+        let mut record = crate::plugin::runtime_tests::record(PLUGIN, 0, true);
+        record
+            .manifest
+            .permissions
+            .extend(["session".to_owned(), "rpc:write".to_owned()]);
+        store.insert_plugin(&record, false).await.unwrap();
+        let owner = crate::plugin::CallRef::from(&record).owner("http.rpc");
         let (state, hub) = load_installation(store).await;
-        (state, hub, uuid::Uuid::new_v4().simple().to_string())
+        (state, hub, uuid::Uuid::new_v4().simple().to_string(), owner)
     }
 
     #[tokio::test]
     async fn reconnect_does_not_renew_and_expiry_only_blocks_new_peers() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, hub, id) = installation(&dir).await;
+        let (state, hub, id, owner) = installation(&dir).await;
         let issued = hub
             .capability(
                 &state.store,
                 &state.keys,
-                PLUGIN,
+                &owner,
                 "session.issue",
                 json!({"id":id,"ttl_seconds":60}),
                 true,
@@ -798,12 +925,12 @@ mod tests {
     #[tokio::test]
     async fn rotation_and_revocation_cannot_be_undone_by_a_late_handshake_or_cleanup() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, hub, id) = installation(&dir).await;
+        let (state, hub, id, owner) = installation(&dir).await;
         let call = |op| {
             hub.capability(
                 &state.store,
                 &state.keys,
-                PLUGIN,
+                &owner,
                 op,
                 json!({"id":id}),
                 true,
@@ -854,9 +981,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_ttl_and_storage_failures_leave_the_peer_in_place() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, hub, id) = installation(&dir).await;
+        let (state, hub, id, owner) = installation(&dir).await;
         let call =
-            |op, payload| hub.capability(&state.store, &state.keys, PLUGIN, op, payload, true);
+            |op, payload| hub.capability(&state.store, &state.keys, &owner, op, payload, true);
         let issued = call("session.issue", json!({"id":id})).await.unwrap();
         let token = issued["token"].as_str().unwrap();
         let (peer, _) = Peer::new(1, MAX_BODY);

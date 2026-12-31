@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use sepia_gateway::{
-    KeyStore, NewProvider, POSTGRES_MIGRATIONS, ProviderProtocol, Store, UpsertClientKey,
+    KeyStore, MIGRATIONS, NewProvider, POSTGRES_MIGRATIONS, ProviderProtocol, Store,
+    UpsertClientKey,
     database::{DatabaseKind, install_drivers},
     database_migration::{IMPORT_TABLE_ORDER, migrate_database_cli, migrate_sqlite_to_postgres},
     db_settings::{self, DatabaseConfig},
@@ -28,6 +29,18 @@ const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_to_postgres_migration_when_test_server_configured() {
+    run_isolated_migration(run_migration_case).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_0055_import_defaults_plugin_generation_to_zero() {
+    run_isolated_migration(run_legacy_plugin_case).await;
+}
+
+async fn run_isolated_migration<F>(case: fn(String) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let Some(base_url) = configured_postgres_server() else {
         return;
     };
@@ -35,13 +48,62 @@ async fn sqlite_to_postgres_migration_when_test_server_configured() {
         .await
         .unwrap_or_else(|error| panic!("cannot isolate the migration test database: {error}"));
     let url = isolated.url();
-    let outcome = tokio::spawn(run_migration_case(url)).await;
+    let outcome = tokio::spawn(case(url)).await;
     isolated.teardown().await;
     match outcome {
         Ok(()) => {}
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => panic!("the migration test task failed: {error}"),
     }
+}
+
+async fn run_legacy_plugin_case(url: String) {
+    let directory = tempdir().unwrap();
+    let source_path = directory.path().join("sqlite-0055.db");
+    // Store::connect would upgrade the source and add generation before the import.
+    let source = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&source_path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    let legacy = sqlx::migrate::Migrator {
+        migrations: MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 55)
+            .cloned()
+            .collect(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    legacy.run(&source).await.unwrap();
+    let has_generation: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('plugins') WHERE name = 'generation'",
+    )
+    .fetch_one(&source)
+    .await
+    .unwrap();
+    assert_eq!(has_generation, 0);
+    sqlx::query(
+        "INSERT INTO plugins (id, name, version, manifest, wasm, sha256, installed_at, updated_at) \
+         VALUES ('legacy', 'Legacy', '1.0.0', '{}', X'0061736D', 'legacy', '2026-01-01', '2026-01-01')",
+    )
+    .execute(&source)
+    .await
+    .unwrap();
+    source.close().await;
+
+    let target = Store::connect_url(&url).await.unwrap();
+    let summary = migrate_sqlite_to_postgres(&source_path, &target)
+        .await
+        .expect("import a SQLite 0055 source without plugins.generation");
+    assert_eq!(summary.rows_for("plugins"), Some(1));
+    let reader = AnyPool::connect(&url).await.unwrap();
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM plugins WHERE id = 'legacy'")
+        .fetch_one(&reader)
+        .await
+        .unwrap();
+    assert_eq!(generation, 0);
 }
 
 async fn run_migration_case(url: String) {
@@ -133,12 +195,19 @@ async fn run_migration_case(url: String) {
         ui_bundle: json!({"entry": "index.html"}),
         sha256: "migration-test-sha256".into(),
         installed_at: "2026-01-01 00:00:00".into(),
+        generation: 0,
         updated_at: "2026-01-02 00:00:00".into(),
     };
     source
         .insert_plugin(&record, false)
         .await
         .expect("a plugin with a BLOB payload");
+    for _ in 0..2 {
+        source
+            .insert_plugin(&record, true)
+            .await
+            .expect("replace the plugin to advance its generation");
+    }
     source
         .plugin_secret_set(&record.id, "api-token", &plugin_nonce, &plugin_ciphertext)
         .await
@@ -158,11 +227,12 @@ async fn run_migration_case(url: String) {
     let source_marker = marker_sqlite(&source_reader).await;
     let source_provider_keys = provider_keys_sqlite(&source_reader).await;
     let source_plugin_secret = plugin_secret_sqlite(&source_reader).await;
-    let source_wasm: Vec<u8> =
-        sqlx::query_scalar("SELECT wasm FROM plugins WHERE id = 'migration-blob'")
+    let (source_wasm, source_generation): (Vec<u8>, i64) =
+        sqlx::query_as("SELECT wasm, generation FROM plugins WHERE id = 'migration-blob'")
             .fetch_one(&source_reader)
             .await
-            .expect("the source plugin BLOB");
+            .expect("the source plugin BLOB and generation");
+    assert_eq!(source_generation, 2);
     let imported_provider_id = provider.id;
     let imported_key_id = source_provider_keys
         .iter()
@@ -229,12 +299,13 @@ async fn run_migration_case(url: String) {
         plugin_secret_any(&target_reader).await,
         source_plugin_secret
     );
-    let target_wasm: Vec<u8> =
-        sqlx::query_scalar("SELECT wasm FROM plugins WHERE id = 'migration-blob'")
+    let (target_wasm, target_generation): (Vec<u8>, i64) =
+        sqlx::query_as("SELECT wasm, generation FROM plugins WHERE id = 'migration-blob'")
             .fetch_one(&target_reader)
             .await
-            .expect("the imported plugin BLOB");
+            .expect("the imported plugin BLOB and generation");
     assert_eq!(target_wasm, source_wasm);
+    assert_eq!(target_generation, source_generation);
     assert_eq!(
         target
             .upstream_key(provider.id, &keys)

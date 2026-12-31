@@ -60,7 +60,13 @@ async fn query_and_row_errors_never_produce_an_empty_or_partial_subscription_set
                 .unwrap();
         let update = format!("UPDATE plugins SET {column} = ? WHERE id = 'beta'");
         sqlx::query(&update).bind("{").execute(&db).await.unwrap();
-        assert!(subscribers(&store, event).await.is_err());
+        assert!(store.plugin_records().await.is_err());
+        if column == "ui_bundle" {
+            // Hook subscriptions do not load UI assets.
+            assert_eq!(subscribers(&store, event).await.unwrap().len(), 2);
+        } else {
+            assert!(subscribers(&store, event).await.is_err());
+        }
         sqlx::query(&update)
             .bind(original)
             .execute(&db)
@@ -189,16 +195,19 @@ async fn exercise(failure: Failure, replay: bool) {
         .unwrap();
     sqlx::query("CREATE TRIGGER count_settlements AFTER DELETE ON quota_reservations BEGIN INSERT INTO settlements VALUES (OLD.id); END")
         .execute(&db).await.unwrap();
+    // Live hooks read only the enabled installations' IDs, timestamps and
+    // config. A BLOB in a projected text column fails the row read itself,
+    // while malformed JSON would only skip the affected guest.
     let inject = match failure {
         Failure::BeforeRoute => "ALTER TABLE plugins RENAME TO offline_plugins",
         Failure::Filter => {
-            "CREATE TRIGGER fail_filter AFTER UPDATE OF status ON requests WHEN NEW.status = 'routing' BEGIN UPDATE plugins SET config = '{'; END"
+            "CREATE TRIGGER fail_filter AFTER UPDATE OF status ON requests WHEN NEW.status = 'routing' BEGIN UPDATE plugins SET enabled = 1, config = X'FF'; END"
         }
         Failure::Upstream => {
-            "CREATE TRIGGER fail_upstream AFTER INSERT ON quota_reservations BEGIN UPDATE plugins SET ui_bundle = '{'; END"
+            "CREATE TRIGGER fail_upstream AFTER INSERT ON quota_reservations BEGIN UPDATE plugins SET enabled = 1, installed_at = X'FF'; END"
         }
         Failure::Completion => {
-            "CREATE TRIGGER fail_observer AFTER UPDATE OF status ON requests WHEN NEW.status = 'success' BEGIN UPDATE plugins SET config = '{'; END"
+            "CREATE TRIGGER fail_observer AFTER UPDATE OF status ON requests WHEN NEW.status = 'success' BEGIN UPDATE plugins SET enabled = 1, config = X'FF'; END"
         }
         Failure::Response(_) => "SELECT 1",
     };
@@ -260,8 +269,8 @@ async fn policy_reads_stop_before_any_upstream_send() {
 async fn response_policy_failures_never_replay_or_deliver_unprocessed_output() {
     for replay in [false, true] {
         for inject in [
-            "UPDATE plugins SET manifest = '{'",
-            "UPDATE plugins SET enabled = 'not-a-boolean'",
+            "UPDATE plugins SET enabled = 1, config = X'FF'",
+            "ALTER TABLE plugins RENAME TO offline_plugins",
         ] {
             exercise(Failure::Response(inject), replay).await;
         }

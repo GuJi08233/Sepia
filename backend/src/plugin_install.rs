@@ -14,9 +14,13 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use crate::{plugin::Package, server::AppState, store::PluginRecord};
+use crate::{
+    plugin::Package,
+    server::AppState,
+    store::{PluginRecord, PluginRevision},
+};
 
-/// The installed package the console showed alongside the candidate.
+/// The installed package state shown alongside a reviewed candidate.
 pub enum InstalledReview {
     Unreviewed,
     Absent,
@@ -37,15 +41,14 @@ impl InstalledReview {
     }
 }
 
-/// Why a package was refused before its installation started.
+/// Why a plugin change was refused before it started.
 #[derive(Debug)]
 pub enum InstallRefusal {
-    /// Another installation of this plugin is running in this process; the
-    /// package is checked again once that one has stored its outcome.
+    /// An installation or management change already owns this plugin.
     Busy,
-    /// The installed package or its enabled state changed after review.
+    /// The candidate or installed package changed since review.
     ReviewChanged,
-    /// The package does not fit the plugin as installed (a downgrade).
+    /// Invalid plugin ID or incompatible package (a downgrade).
     Rejected(String),
     /// The installed plugin could not be read.
     Unavailable(String),
@@ -61,13 +64,15 @@ pub struct PluginInstallSnapshot {
     pub from_version: Option<String>,
     /// `validating`, `migrating`, `storing`, `reloading`, `done` or `failed`.
     pub phase: &'static str,
-    /// Why nothing was stored, when the job ended failed.
+    /// A reload can fail after the package was committed.
+    pub stored: bool,
     pub error: Option<String>,
 }
 
 #[derive(Default)]
 struct Progress {
     phase: &'static str,
+    stored: bool,
     outcome: Option<Result<(), String>>,
 }
 
@@ -88,6 +93,7 @@ impl PluginInstallJob {
             version: self.version.clone(),
             from_version: self.from_version.clone(),
             phase: progress.phase,
+            stored: progress.stored,
             error: progress
                 .outcome
                 .as_ref()
@@ -99,10 +105,17 @@ impl PluginInstallJob {
         self.progress.lock().unwrap().phase = phase;
     }
 
-    fn end(&self, phase: &'static str, outcome: Result<(), String>) {
+    fn stored(&self) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.stored = true;
+        progress.phase = "reloading";
+    }
+
+    fn end(&self, phase: &'static str, outcome: Result<(), String>) -> bool {
         let mut progress = self.progress.lock().unwrap();
         progress.phase = phase;
         progress.outcome = Some(outcome);
+        progress.stored
     }
 }
 
@@ -135,23 +148,42 @@ impl PluginInstallJobs {
         self.by_plugin.lock().unwrap().get(plugin_id).cloned()
     }
 
-    /// Claims the plugin's installation slot; `false` when one is running.
-    fn claim(&self, plugin_id: &str) -> bool {
-        self.running.lock().unwrap().insert(plugin_id.to_owned())
+    /// Share the installation slot with configuration and lifecycle changes.
+    pub(crate) fn try_change(&self, id: &str) -> Result<PluginChange, InstallRefusal> {
+        // Some SQL collations ignore trailing spaces. Reject aliases before
+        // they can claim a different slot for the same row.
+        if !crate::plugin::valid_id(id) {
+            return Err(InstallRefusal::Rejected("invalid plugin id".into()));
+        }
+        self.running
+            .lock()
+            .unwrap()
+            .insert(id.to_owned())
+            .then(|| PluginChange {
+                running: self.running.clone(),
+                id: id.to_owned(),
+            })
+            .ok_or(InstallRefusal::Busy)
     }
+}
 
-    fn release(&self, plugin_id: &str) {
-        self.running.lock().unwrap().remove(plugin_id);
+pub(crate) struct PluginChange {
+    running: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for PluginChange {
+    fn drop(&mut self) {
+        self.running.lock().unwrap().remove(&self.id);
     }
 }
 
 /// The record an install stores: an upgrade keeps the installed plugin's
-/// config and enabled state; a fresh install starts disabled. The one
-/// refusal is a downgrade.
+/// config and enabled state; a fresh install starts disabled.
 fn install_record(
     existing: Option<PluginRecord>,
     parsed: &Package,
-) -> Result<(PluginRecord, bool), String> {
+) -> Result<(PluginRecord, Option<PluginRevision>), String> {
     let mut ui_bundle = serde_json::Map::new();
     for (path, bytes) in &parsed.ui {
         use base64::Engine;
@@ -160,7 +192,7 @@ fn install_record(
             serde_json::json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
         );
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::store::plugin_revision();
     let Some(mut record) = existing else {
         return Ok((
             PluginRecord {
@@ -175,11 +207,15 @@ fn install_record(
                 ui_bundle: serde_json::Value::Object(ui_bundle),
                 sha256: parsed.sha256.clone(),
                 installed_at: now.clone(),
+                generation: 0,
                 updated_at: now,
             },
-            false,
+            None,
         ));
     };
+    if record.status == "uninstalling" {
+        return Err("plugin is uninstalling".into());
+    }
     let old = semver::Version::parse(&record.version).ok();
     let new = semver::Version::parse(&parsed.manifest.version).ok();
     if let (Some(old), Some(new)) = (old, new)
@@ -187,6 +223,18 @@ fn install_record(
     {
         return Err("downgrade not allowed".into());
     }
+    let previous = PluginRevision {
+        generation: record.generation,
+        version: record.version,
+        sha256: record.sha256,
+        status: record.status,
+        updated_at: record.updated_at,
+    };
+    // The guarded UPDATE increments exactly this generation before publication.
+    record.generation = previous
+        .generation
+        .checked_add(1)
+        .ok_or("plugin generation exhausted")?;
     record.name = parsed.manifest.name.clone();
     record.version = parsed.manifest.version.clone();
     record.manifest = parsed.manifest.clone();
@@ -200,7 +248,7 @@ fn install_record(
         "disabled"
     }
     .into();
-    Ok((record, true))
+    Ok((record, Some(previous)))
 }
 
 /// Starts the installation of the unpacked package and returns at once. The
@@ -209,39 +257,42 @@ fn install_record(
 /// the one other consoles need.
 ///
 /// One installation of a plugin runs at a time. The installed record is read
-/// once the slot is claimed. Check the review against the very same record
-/// that determines whether the replacement will run a migration.
+/// once the slot is claimed, so the package is checked against what an
+/// installation that finished meanwhile stored, never against the version
+/// the uploading console had seen; a package offered while one runs is
+/// refused rather than queued behind it.
 pub async fn start_install(
+    state: &AppState,
+    parsed: Package,
+) -> Result<Arc<PluginInstallJob>, InstallRefusal> {
+    start_install_reviewed(state, parsed, InstalledReview::Unreviewed).await
+}
+
+/// Start an installation after the console's candidate and installed-state
+/// review have been checked against the same row used for the guarded commit.
+pub async fn start_install_reviewed(
     state: &AppState,
     parsed: Package,
     review: InstalledReview,
 ) -> Result<Arc<PluginInstallJob>, InstallRefusal> {
     let plugin_id = parsed.manifest.id.clone();
-    if !state.plugin_install_jobs.claim(&plugin_id) {
-        return Err(InstallRefusal::Busy);
+    // Claim before the first lookup. Dropping an interrupted lookup also
+    // releases its slot, while an admitted job takes ownership until the end.
+    let change = state.plugin_install_jobs.try_change(&plugin_id)?;
+    let existing = state
+        .store
+        .plugin(&plugin_id)
+        .await
+        .map_err(InstallRefusal::Unavailable)?;
+    if !review.matches(existing.as_ref()) {
+        drop(change);
+        return Err(InstallRefusal::ReviewChanged);
     }
-    let prepared = match state.store.plugin(&plugin_id).await {
-        Ok(existing) if !review.matches(existing.as_ref()) => Err(InstallRefusal::ReviewChanged),
-        Ok(existing) => {
-            let previous_version = existing.as_ref().map(|record| record.version.clone());
-            match install_record(existing, &parsed) {
-                Ok((record, replace)) => Ok((record, replace, previous_version)),
-                Err(message) => Err(InstallRefusal::Rejected(message)),
-            }
-        }
-        Err(message) => Err(InstallRefusal::Unavailable(message)),
-    };
-    let (record, replace, previous_version) = match prepared {
-        Ok(prepared) => prepared,
-        Err(refusal) => {
-            state.plugin_install_jobs.release(&plugin_id);
-            return Err(refusal);
-        }
-    };
+    let (record, previous) = install_record(existing, &parsed).map_err(InstallRefusal::Rejected)?;
     let job = Arc::new(PluginInstallJob {
         plugin_id,
         version: parsed.manifest.version.clone(),
-        from_version: previous_version,
+        from_version: previous.as_ref().map(|revision| revision.version.clone()),
         started_at: chrono::Utc::now().to_rfc3339(),
         progress: Progress {
             phase: "validating",
@@ -257,22 +308,20 @@ pub async fn start_install(
         let outcome = run(
             &task_state,
             &task_job,
-            &parsed.wasm,
+            parsed.wasm,
             &record,
-            replace,
+            previous.as_ref(),
             &review,
         )
         .await;
         let done = outcome.is_ok();
-        task_job.end(if done { "done" } else { "failed" }, outcome);
-        task_state.plugin_install_jobs.release(&task_job.plugin_id);
-        if done {
+        let stored = task_job.end(if done { "done" } else { "failed" }, outcome);
+        drop(change);
+        if stored {
             // Plugins are mirrored to replicas: they learn of the newer
             // configuration here, since the install request's own bump
             // happened before the plugin existed.
-            if let Err(error) = task_state.store.bump_config_version().await {
-                eprintln!("config version bump failed: {error}");
-            }
+            task_state.store.notify_replicas().await;
             task_state.events.publish(&["plugins"]);
         }
     });
@@ -282,23 +331,23 @@ pub async fn start_install(
 async fn run(
     state: &AppState,
     job: &PluginInstallJob,
-    wasm: &[u8],
+    wasm: Vec<u8>,
     record: &PluginRecord,
-    replace: bool,
+    previous: Option<&PluginRevision>,
     review: &InstalledReview,
 ) -> Result<(), String> {
+    job.set_phase("validating");
+    let compiler = state.plugins.read().await.compiler();
+    let module = compiler.compile(wasm).await.map_err(|e| e.to_string())?;
     let reviewed_sha256 = match review {
         InstalledReview::Present { sha256, .. } => Some(sha256.as_str()),
         _ => None,
     };
-    job.set_phase("validating");
-    state.plugins.read().await.validate_module(wasm)?;
     // The migration runs the NEW module against the installed record before
     // anything is stored: when it fails, the previous version stays active.
-    if replace && record.enabled {
-        let runtime = state.plugins.read().await;
-        let selection = crate::plugin::host_http_client(state).await;
-        // Validation can take long enough for another administrator to disable the plugin.
+    let migration = if let Some(previous) = previous
+        && record.enabled
+    {
         if let Some(sha256) = reviewed_sha256
             && !state
                 .store
@@ -307,26 +356,43 @@ async fn run(
         {
             return Err("plugin changed before migration, review it again".into());
         }
+        if state.store.site_role().await == crate::replication::SiteRole::Replica {
+            return Err("site became a replica during installation".into());
+        }
         job.set_phase("migrating");
-        runtime
-            .invoke_module(
-                &state.store,
-                &state.keys,
-                &selection.client,
-                record,
-                wasm,
-                "plugin.migrate",
-                serde_json::json!({"from_version": job.from_version.as_deref().unwrap_or_default()}),
-                None,
-            )
-            .await
-            .map_err(|message| format!("plugin migration failed: {message}"))?;
-    }
+        let selection = crate::plugin::host_http_client(state).await;
+        let invocation =
+            state
+                .plugins
+                .read()
+                .await
+                .with_module(record.into(), module.clone(), "plugin.migrate");
+        Some(
+            invocation
+                .stage_migration(state, &selection.client, previous)
+                .await
+                .map_err(|message| format!("plugin migration failed: {message}"))?,
+        )
+    } else {
+        None
+    };
     job.set_phase("storing");
+    let lease = crate::plugin::ReloadLease::for_change(&state.plugins).await;
     state
         .store
-        .insert_plugin_checked(record, replace, reviewed_sha256)
+        .commit_plugin_install(record, previous, migration.as_deref())
         .await?;
-    job.set_phase("reloading");
-    state.plugins.write().await.reload(&state.store).await
+    job.stored();
+    if migration.is_some() {
+        lease.publish_upgrade(record, module).await;
+        return Ok(());
+    }
+    drop(module);
+    lease
+        .publish(
+            &state.store,
+            Some((&record.id, &record.sha256, record.enabled)),
+        )
+        .await
+        .map_err(|e| format!("plugin stored, reload failed: {e}"))
 }

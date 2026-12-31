@@ -143,6 +143,7 @@ async fn install(
                 ui_bundle: json!({}),
                 sha256: String::new(),
                 installed_at: String::new(),
+                generation: 0,
                 updated_at: String::new(),
             },
             false,
