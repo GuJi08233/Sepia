@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::{futures::Notified, mpsc};
 use tokio::time::Instant;
 
@@ -922,6 +922,51 @@ fn parse_proposals(text: &str) -> Result<Vec<Value>, String> {
     Ok(routes.clone())
 }
 
+fn ai_error_detail(body: &Value, secret: &str) -> Option<String> {
+    // An error string can embed headers, assignments or serialized JSON.
+    static SENSITIVE_FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)bearer\s|(?:authorization|cookie|password|api[-_ ]?key|access[-_ ]?token)[\s"'\\`]*[:=]"#,
+        )
+        .expect("valid sensitive field pattern")
+    });
+
+    [
+        &body["error"],
+        &body["error"]["message"],
+        &body["message"],
+        &body["detail"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find_map(|message| {
+        // Remove echoes before truncation, including those crossing the limit.
+        let message = if secret.is_empty() {
+            message.to_owned()
+        } else {
+            message.replace(secret, "…")
+        };
+        let clean = message.replace(
+            |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'),
+            " ",
+        );
+        let clean = clean.trim();
+        if clean.is_empty()
+            || (clean.contains("://") && clean.contains('@'))
+            || SENSITIVE_FIELD.is_match(clean)
+        {
+            return None;
+        }
+        let mut chars = clean.chars();
+        let mut detail: String = chars.by_ref().take(500).collect();
+        if chars.next().is_some() {
+            detail.pop();
+            detail.push('…');
+        }
+        Some(detail)
+    })
+}
+
 async fn pool_chat(
     client: &reqwest::Client,
     endpoint: &str,
@@ -956,21 +1001,9 @@ async fn pool_chat(
         .await
         .map_err(|_| format!("AI service returned HTTP {status} with an unreadable body"))?;
     if !status.is_success() {
-        let message = body
-            .get("error")
-            .and_then(|value| {
-                value.as_str().map(str::to_owned).or_else(|| {
-                    value
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-            })
-            .unwrap_or_default();
-        return Err(if message.is_empty() {
-            format!("AI service returned HTTP {status}")
-        } else {
-            format!("AI service returned HTTP {status}: {message}")
+        return Err(match ai_error_detail(&body, secret) {
+            Some(message) => format!("AI service returned HTTP {status}: {message}"),
+            None => format!("AI service returned HTTP {status}"),
         });
     }
     let content = body
@@ -1674,6 +1707,81 @@ pub fn routes() -> axum::Router<AppState> {
         )
         .route("/ai/pool/{id}/test", post(test_pool_service))
         .route("/ai/routes/generate", post(generate_routes))
+}
+
+#[cfg(test)]
+mod error_detail_tests {
+    use super::*;
+
+    #[test]
+    fn ai_error_detail_uses_the_first_nonempty_string() {
+        for (body, expected) in [
+            (json!({"error":" top ", "message":"later"}), Some("top")),
+            (
+                json!({"error":{"message":"nested"}, "message":"later"}),
+                Some("nested"),
+            ),
+            (
+                json!({"error":" ", "message":" reason ", "detail":"later"}),
+                Some("reason"),
+            ),
+            (
+                json!({"error":{"message":false}, "message":null, "detail":"retry"}),
+                Some("retry"),
+            ),
+            (
+                json!({"error":{"message":"\n"}, "message":[], "detail":"retry"}),
+                Some("retry"),
+            ),
+            (json!({"error":0, "message":{}, "detail":42}), None),
+            (json!("unstructured"), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(ai_error_detail(&body, "").as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn ai_error_detail_skips_sensitive_fields_even_in_serialized_json() {
+        let secret = uuid::Uuid::new_v4().to_string();
+        let value = uuid::Uuid::new_v4().to_string();
+        for unsafe_detail in [
+            json!({"password": value}).to_string(),
+            json!({"api_key": value}).to_string(),
+            format!("'Access_Token' \t= {value}"),
+            format!("X-API-Key : {value}"),
+            format!(r#"upstream: \"Authorization\" : \"{value}\""#),
+            format!("Cookie = {value}"),
+        ] {
+            let body = json!({"message": unsafe_detail, "detail": "retry"});
+            assert!(ai_error_detail(&body, &secret).as_deref() == Some("retry"));
+            let body = json!({"detail": unsafe_detail});
+            assert!(ai_error_detail(&body, &secret).is_none());
+        }
+        let body = json!({"message": "invalid password format"});
+        assert_eq!(
+            ai_error_detail(&body, &secret).as_deref(),
+            Some("invalid password format")
+        );
+    }
+
+    #[test]
+    fn ai_error_detail_is_bounded_and_single_line() {
+        let value = uuid::Uuid::new_v4().to_string();
+        let body = json!({"message":format!("  unavailable\nnow\ttry\u{0}later\u{2028}{value}  ")});
+        let detail = ai_error_detail(&body, &value).unwrap();
+        assert!(!detail.contains(&value));
+        assert_eq!(detail, "unavailable now try later …");
+        let long = "请".repeat(500);
+        assert_eq!(ai_error_detail(&json!({"detail":long}), "").unwrap(), long);
+        let body = json!({"error":format!("{}{value}retry", "请".repeat(498))});
+        let detail = ai_error_detail(&body, &value).unwrap();
+        assert!(detail == format!("{}……", "请".repeat(498)));
+        let body = json!({"message":format!("{}: {value}", axum::http::header::AUTHORIZATION), "detail":"retry"});
+        assert!(ai_error_detail(&body, "").as_deref() == Some("retry"));
+        let body = json!({"detail":format!("https://{value}@example.invalid")});
+        assert!(ai_error_detail(&body, "").is_none());
+    }
 }
 
 #[cfg(test)]

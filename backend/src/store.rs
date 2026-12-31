@@ -3187,10 +3187,29 @@ impl Store {
         key_id: i64,
         key_store: &KeyStore,
     ) -> Result<String, String> {
-        let row = sqlx::query("SELECT nonce, ciphertext FROM provider_keys WHERE id = ? AND provider_id = ? AND disabled = 0").bind(key_id).bind(provider_id).fetch_optional(&self.pool).await.map_err(|e| e.to_string())?.ok_or("provider key not found")?;
-        Ok(key_store
-            .decrypt(row.get("nonce"), row.get("ciphertext"))?
-            .to_string())
+        self.optional_upstream_key_by_id(provider_id, key_id, key_store)
+            .await?
+            .ok_or_else(|| "provider key not found".to_string())
+    }
+    pub(crate) async fn optional_upstream_key_by_id(
+        &self,
+        provider_id: i64,
+        key_id: i64,
+        key_store: &KeyStore,
+    ) -> Result<Option<String>, String> {
+        let Some(row) = sqlx::query(
+            "SELECT nonce, ciphertext FROM provider_keys WHERE id = ? AND provider_id = ? AND disabled = 0",
+        )
+        .bind(key_id)
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let nonce = row.try_get("nonce").map_err(|e| e.to_string())?;
+        let ciphertext = row.try_get("ciphertext").map_err(|e| e.to_string())?;
+        Ok(Some(key_store.decrypt(nonce, ciphertext)?.to_string()))
     }
     pub async fn upstream_key(
         &self,

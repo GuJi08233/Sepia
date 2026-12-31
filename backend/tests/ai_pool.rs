@@ -729,6 +729,73 @@ async fn generation_reloads_lower_limit_after_external_update() {
 }
 
 #[tokio::test]
+async fn failed_batch_reports_top_level_detail() {
+    use axum::http::StatusCode;
+    let value = uuid::Uuid::new_v4().to_string();
+    for (status, body, description) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"message":"retry later"}).to_string(),
+            ": retry later",
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"detail":"planner offline"}).to_string(),
+            ": planner offline",
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"detail": json!({"api_key": value}).to_string()}).to_string(),
+            "",
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            "<html>upstream unavailable</html>".to_owned(),
+            " with an unreadable body",
+        ),
+    ] {
+        let (address, state, _directory) = gateway(&["example".into()]).await;
+        let base = format!("http://{address}");
+        let (client, cookie) = admin(&base, &state).await;
+        enable_pool(&client, &base, &cookie).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = calls.clone();
+        let upstream = serve(Router::new().fallback(any(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = body.clone();
+            async move { (status, body) }
+        })))
+        .await;
+        client
+            .post(format!("{base}/api/v1/ai/pool"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&service_body(&format!("http://{upstream}"), "planner-x", 1))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let response = client
+            .post(format!("{base}/api/v1/ai/routes/generate"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&json!({"instruction":"group","batch_size":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!result.to_string().contains(&value));
+        assert_eq!(
+            result["errors"],
+            json!([format!(
+                "batch 1: AI service returned HTTP {status}{description}"
+            )])
+        );
+    }
+}
+
+#[tokio::test]
 async fn generation_dispatches_batches_dynamically_and_retries_failures() {
     let models: Vec<String> = (0..6).map(|index| format!("m-{index}")).collect();
     let (address, state, _directory) = gateway(&models).await;

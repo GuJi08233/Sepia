@@ -143,15 +143,18 @@ impl Gateway {
         provider.id
     }
 
-    async fn submit(&self, path: &str, model: &str) -> Value {
-        let response = self
-            .client
+    async fn submit_raw(&self, path: &str, model: &str) -> reqwest::Response {
+        self.client
             .post(format!("{}{path}", self.url))
             .bearer_auth(&self.key)
             .json(&json!({"model":model,"prompt":"a task"}))
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    async fn submit(&self, path: &str, model: &str) -> Value {
+        let response = self.submit_raw(path, model).await;
         assert_eq!(response.status(), 200);
         response.json().await.unwrap()
     }
@@ -163,6 +166,387 @@ impl Gateway {
             .send()
             .await
             .unwrap()
+    }
+
+    async fn submitted_video() -> (Self, Hits, String) {
+        let gateway = Self::new().await;
+        let (address, hits) = upstream("original", "queued").await;
+        gateway.provider(address, "video-a").await;
+        let body = gateway.submit("/v1/videos", "video-a").await;
+        (gateway, hits, body["id"].as_str().unwrap().to_owned())
+    }
+
+    async fn video_with_permission_failure(setup: Option<&str>) -> (Self, Hits, String) {
+        let (gateway, hits, id) = Self::submitted_video().await;
+        let owner = gateway
+            .store
+            .authenticate_client(&gateway.key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut policy = gateway.store.client_policy(owner.id).await.unwrap();
+        if let Some(sql) = setup {
+            policy.allowed_groups.push("official".into());
+            gateway.execute(sql).await;
+        } else {
+            let provider: i64 = sqlx::query_scalar("SELECT provider_id FROM auxiliary_tasks")
+                .fetch_one(&gateway.pool)
+                .await
+                .unwrap();
+            policy.excluded_providers.push(provider);
+        }
+        gateway
+            .store
+            .set_client_policy(owner.id, &policy)
+            .await
+            .unwrap();
+        (gateway, hits, id)
+    }
+
+    async fn batch(&self, ids: &[&str]) -> reqwest::Response {
+        self.client
+            .post(format!("{}/suno/fetch", self.url))
+            .bearer_auth(&self.key)
+            .json(&json!({"ids":ids}))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn execute(&self, sql: &str) {
+        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    }
+
+    async fn assert_no_reservations(&self) {
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quota_reservations")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    async fn assert_failed_poll(&self, hits: &Hits, id: &str, status: u16, message: &str) {
+        let response = self.poll(id, &self.key).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["message"],
+            message
+        );
+        assert_eq!(hits.lock().unwrap().len(), 1);
+        self.assert_no_reservations().await;
+        let requests = self.store.requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let failed = requests.iter().find(|row| row.status == "failed").unwrap();
+        assert_eq!(
+            (
+                failed.input_tokens,
+                failed.output_tokens,
+                failed.cost_micros
+            ),
+            (0, 0, 0)
+        );
+        assert!(self.store.attempts(&failed.id).await.unwrap().is_empty());
+        let usage: (i64, i64, i64) = sqlx::query_as(
+            "SELECT SUM(requests), SUM(tokens), SUM(amount_micros) FROM quota_usage",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(usage, (2, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn poll_read_error_is_not_unknown_task() {
+    let (gateway, hits, id) = Gateway::submitted_video().await;
+    assert_eq!(gateway.poll("missing", &gateway.key).await.status(), 404);
+    assert_eq!(gateway.poll(&id, &gateway.other).await.status(), 404);
+    gateway
+        .execute("ALTER TABLE auxiliary_tasks RENAME TO saved_tasks")
+        .await;
+    let response = gateway.poll(&id, &gateway.key).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["message"],
+        "task lookup unavailable"
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_eq!(gateway.store.requests().await.unwrap().len(), 1);
+    gateway.assert_no_reservations().await;
+    gateway
+        .execute("ALTER TABLE saved_tasks RENAME TO auxiliary_tasks")
+        .await;
+    assert_eq!(gateway.poll(&id, &gateway.key).await.status(), 200);
+    assert_eq!(hits.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn poll_authentication_read_error_is_not_an_invalid_client() {
+    let (gateway, hits, id) = Gateway::submitted_video().await;
+    let other = gateway
+        .store
+        .authenticate_client(&gateway.other)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut policy = gateway.store.client_policy(other.id).await.unwrap();
+    policy.ip_whitelist.push("192.0.2.1".into());
+    gateway
+        .store
+        .set_client_policy(other.id, &policy)
+        .await
+        .unwrap();
+    assert_eq!(gateway.poll(&id, &gateway.other).await.status(), 401);
+    gateway.store.revoke_client_key(other.id).await.unwrap();
+    assert_eq!(gateway.poll(&id, &gateway.other).await.status(), 401);
+
+    gateway
+        .execute("ALTER TABLE client_keys RENAME COLUMN models TO saved_models")
+        .await;
+    assert_eq!(gateway.poll(&id, &gateway.key).await.status(), 500);
+    assert_eq!(
+        gateway.submit_raw("/v1/videos", "video-a").await.status(),
+        401
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_eq!(gateway.store.requests().await.unwrap().len(), 1);
+    gateway.assert_no_reservations().await;
+}
+
+#[tokio::test]
+async fn suno_batch_read_error_sends_nothing() {
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("music", "song").await;
+    gateway.provider(address, "suno_music").await;
+    let first = gateway.submit("/suno/submit/music", "suno_music").await;
+    let second = gateway.submit("/suno/submit/music", "suno_music").await;
+    let ids = [
+        first["data"].as_str().unwrap(),
+        second["data"].as_str().unwrap(),
+    ];
+    gateway
+        .execute("ALTER TABLE auxiliary_tasks RENAME TO saved_tasks")
+        .await;
+    assert_eq!(gateway.batch(&ids).await.status(), 500);
+
+    // Only the second lookup raises a SQLite integer overflow. Verify that
+    // the first task is still readable through the very same view.
+    gateway.execute("CREATE VIEW auxiliary_tasks AS
+        SELECT task_id, client_key_id, provider_id, provider_key_id, kind, upstream_task_id, endpoint,
+        CASE WHEN rowid = (SELECT MAX(rowid) FROM saved_tasks)
+             THEN abs(-9223372036854775808) ELSE model END AS model FROM saved_tasks").await;
+    assert_eq!(gateway.batch(&ids[..1]).await.status(), 200);
+    assert_eq!(hits.lock().unwrap().len(), 3);
+    assert_eq!(gateway.batch(&ids).await.status(), 500);
+    assert_eq!(hits.lock().unwrap().len(), 3);
+    assert_eq!(gateway.store.requests().await.unwrap().len(), 3);
+    gateway.assert_no_reservations().await;
+}
+
+// Reserve runs after the task and routing snapshot are read, before the group check.
+const DELETE_PROVIDER: &str = "CREATE TRIGGER delete_provider AFTER INSERT ON quota_reservations
+        BEGIN
+            DELETE FROM route_candidates;
+            UPDATE attempts SET provider_id = NULL;
+            DELETE FROM providers;
+        END";
+
+#[tokio::test]
+async fn pinned_permission_error_settles_once() {
+    const BREAK_LOOKUP: &str = "ALTER TABLE providers RENAME COLUMN group_id TO saved_group";
+    for (setup, status, message) in [
+        (None, 503, "no upstream candidate available"),
+        (
+            Some(DELETE_PROVIDER),
+            503,
+            "no upstream candidate available",
+        ),
+        (Some(BREAK_LOOKUP), 500, "task lookup unavailable"),
+    ] {
+        let (gateway, hits, id) = Gateway::video_with_permission_failure(setup).await;
+        gateway
+            .execute("CREATE TABLE settlements (status TEXT)")
+            .await;
+        gateway
+            .execute(
+                "CREATE TRIGGER count_settlements AFTER UPDATE OF status ON requests
+            WHEN NEW.status = 'failed' BEGIN INSERT INTO settlements VALUES(NEW.status); END",
+            )
+            .await;
+        gateway
+            .assert_failed_poll(&hits, &id, status, message)
+            .await;
+        if setup == Some(DELETE_PROVIDER) {
+            let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM providers")
+                .fetch_one(&gateway.pool)
+                .await
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settlements")
+            .fetch_one(&gateway.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[tokio::test]
+async fn pinned_lookup_errors_never_fall_back() {
+    const LEGACY: &str = "UPDATE auxiliary_tasks SET endpoint = NULL";
+    const UNBOUND: &str = "UPDATE auxiliary_tasks SET endpoint = NULL, provider_key_id = NULL";
+    const HIDE_DATA: &str = "ALTER TABLE provider_keys RENAME COLUMN ciphertext TO saved_data";
+    for (prepare, fault) in [
+        (
+            Some(LEGACY),
+            "ALTER TABLE provider_endpoints RENAME COLUMN position TO saved_position",
+        ),
+        (
+            Some(LEGACY),
+            "ALTER TABLE provider_keys RENAME COLUMN models TO saved_models",
+        ),
+        (Some(UNBOUND), HIDE_DATA),
+        (None, HIDE_DATA),
+        (
+            None,
+            "UPDATE provider_keys SET ciphertext = substr(ciphertext, 1, 1)",
+        ),
+    ] {
+        let (gateway, hits, id) = Gateway::submitted_video().await;
+        if let Some(sql) = prepare {
+            gateway.execute(sql).await;
+        }
+        gateway.execute(fault).await;
+        gateway
+            .assert_failed_poll(&hits, &id, 500, "task lookup unavailable")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn disabled_submitting_key_is_unavailable() {
+    for legacy in [false, true] {
+        let (gateway, hits, id) = Gateway::submitted_video().await;
+        if legacy {
+            gateway
+                .execute("UPDATE auxiliary_tasks SET endpoint = NULL")
+                .await;
+        }
+        gateway
+            .execute("UPDATE provider_keys SET disabled = 1")
+            .await;
+        gateway
+            .assert_failed_poll(&hits, &id, 503, "submitting task key unavailable")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn poll_settlement_failure_takes_precedence() {
+    let (gateway, hits, id) = Gateway::submitted_video().await;
+    gateway
+        .execute("UPDATE provider_keys SET disabled = 1")
+        .await;
+    assert_poll_settlement_failure(&gateway, &hits, &id).await;
+}
+
+#[tokio::test]
+async fn deleted_provider_does_not_mask_poll_settlement_failure() {
+    let (gateway, hits, id) = Gateway::video_with_permission_failure(Some(DELETE_PROVIDER)).await;
+    assert_poll_settlement_failure(&gateway, &hits, &id).await;
+}
+
+async fn assert_poll_settlement_failure(gateway: &Gateway, hits: &Hits, id: &str) {
+    gateway
+        .execute(
+            "CREATE TRIGGER reject_settlement BEFORE DELETE ON quota_reservations
+        BEGIN SELECT RAISE(FAIL, 'settlement blocked'); END",
+        )
+        .await;
+    let response = gateway.poll(id, &gateway.key).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["message"],
+        "request settlement unavailable"
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn accepted_task_keeps_status_and_binding() {
+    use axum::http::StatusCode;
+    let gateway = Gateway::new().await;
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = hits.clone();
+    let address = serve(Router::new().fallback(any(move |uri: axum::http::Uri| {
+        let recorded = recorded.clone();
+        async move {
+            recorded.lock().unwrap().push(uri.path().to_owned());
+            let status = if uri.path() == "/v1/videos" {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (status, axum::Json(json!({"id":"queued"})))
+        }
+    })))
+    .await;
+    gateway.provider(address, "video-a").await;
+    let response = gateway.submit_raw("/v1/videos", "video-a").await;
+    assert_eq!(response.status(), 202);
+    let body: Value = response.json().await.unwrap();
+    let id = body["id"].as_str().unwrap();
+    assert_ne!(id, "queued");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auxiliary_tasks")
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let response = gateway.poll(id, &gateway.key).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], id);
+    assert_eq!(*hits.lock().unwrap(), ["/v1/videos", "/v1/videos/queued"]);
+}
+
+#[tokio::test]
+async fn creation_without_a_task_id_is_still_a_terminal_error() {
+    use axum::http::StatusCode;
+    for (status, body) in [
+        (StatusCode::ACCEPTED, ""),
+        (StatusCode::NO_CONTENT, ""),
+        (StatusCode::RESET_CONTENT, ""),
+        (StatusCode::RESET_CONTENT, r#"{"id":"queued"}"#),
+    ] {
+        let gateway = Gateway::new().await;
+        let hits = Arc::new(Mutex::new(0));
+        let recorded = hits.clone();
+        let address = serve(Router::new().fallback(any(move || {
+            let recorded = recorded.clone();
+            async move {
+                *recorded.lock().unwrap() += 1;
+                (status, [("content-type", "application/json")], body)
+            }
+        })))
+        .await;
+        gateway.provider(address, "video-a").await;
+        let response = gateway.submit_raw("/v1/videos", "video-a").await;
+        assert_eq!(response.status(), 502);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["message"],
+            "upstream task response has no task identifier; upstream task may already exist"
+        );
+        assert_eq!(*hits.lock().unwrap(), 1);
+        let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auxiliary_tasks")
+            .fetch_one(&gateway.pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0);
+        gateway.assert_no_reservations().await;
+        let row = gateway.store.requests().await.unwrap().remove(0);
+        assert_eq!(row.status, "failed");
+        let attempts = gateway.store.attempts(&row.id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, "failed");
     }
 }
 

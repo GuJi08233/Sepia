@@ -120,13 +120,16 @@ impl Store {
         if policy.allowed_groups.is_empty() {
             return Ok(true);
         }
-        let group: String = sqlx::query("SELECT group_id FROM providers WHERE id = ?")
+        let Some(row) = sqlx::query("SELECT group_id FROM providers WHERE id = ?")
             .bind(provider_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| e.to_string())?
-            .ok_or("provider not found")?
-            .get("group_id");
+        else {
+            // A provider removed since the routing snapshot is no longer eligible.
+            return Ok(false);
+        };
+        let group: String = row.try_get("group_id").map_err(|e| e.to_string())?;
         Ok(policy.allowed_groups.contains(&group))
     }
     pub async fn channel_groups(&self) -> Result<Vec<crate::store::ChannelGroup>, String> {

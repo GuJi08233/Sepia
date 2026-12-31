@@ -553,7 +553,7 @@ mod truncated_2xx {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    async fn truncated_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    async fn truncated_upstream(status: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let posts = Arc::new(AtomicUsize::new(0));
@@ -567,7 +567,7 @@ mod truncated_2xx {
                     assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
                 }
                 assert!(headers.starts_with("POST "));
-                // Drain the POST so the only failure is EOF inside the 200 body.
+                // Drain the POST so the only failure is EOF inside the 2xx body.
                 let length = headers
                     .lines()
                     .filter_map(|line| line.split_once(':'))
@@ -579,26 +579,33 @@ mod truncated_2xx {
                     .unwrap();
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
                 hits.fetch_add(1, Ordering::SeqCst);
-                let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{";
-                stream.get_mut().write_all(reply).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{"
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
                 stream.get_mut().shutdown().await.unwrap();
             }
         });
         (address, posts)
     }
 
-    // `task` names the creating endpoints (/v1/videos, /suno/submit/*): a
-    // 2xx whose body is interrupted may already be a billable upstream task,
-    // and since PR #453 an ordinary request no longer fails over either —
-    // the upstream answered 2xx, so a retry would repeat billable work.
-    async fn check(path: &str, model: &str, body: Value, task: bool) {
-        let expected_status = 502u16;
-        let interrupted = if task {
-            "upstream task response body was interrupted; task may already exist"
-        } else {
-            "upstream response body was interrupted"
-        };
-        let (a, a_hits) = truncated_upstream().await;
+    struct Gateway {
+        directory: tempfile::TempDir,
+        store: Store,
+        fallback: Hits,
+        address: SocketAddr,
+        plaintext: String,
+    }
+
+    impl Gateway {
+        fn post(&self, path: &str) -> reqwest::RequestBuilder {
+            reqwest::Client::new()
+                .post(format!("http://{}{path}", self.address))
+                .bearer_auth(&self.plaintext)
+        }
+    }
+
+    async fn gateway(a: SocketAddr, model: &str) -> Gateway {
         let (b, b_hits) = upstream().await;
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("truncated.db");
@@ -629,16 +636,52 @@ mod truncated_2xx {
         store.set_setting("max_attempts", &json!(2)).await.unwrap();
         let plaintext = client_key(&store, vec!["*".into()]).await;
         let address = serve(app(AppState::for_testing(store.clone()).await)).await;
-        let response = reqwest::Client::new()
-            .post(format!("http://{address}{path}"))
-            .bearer_auth(plaintext)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        Gateway {
+            directory,
+            store,
+            fallback: b_hits,
+            address,
+            plaintext,
+        }
+    }
+
+    // `task` names the creating endpoints (/v1/videos, /suno/submit/*): a
+    // 2xx whose body is interrupted may already be a billable upstream task,
+    // and since PR #453 an ordinary request no longer fails over either —
+    // the upstream answered 2xx, so a retry would repeat billable work.
+    async fn check(path: &str, model: &str, body: Value, task: bool) {
+        let expected_status = 502u16;
+        let interrupted = if task {
+            "upstream task response body was interrupted; task may already exist"
+        } else {
+            "upstream response body was interrupted"
+        };
+        let status = match path {
+            "/v1/images/generations" => "201 Created",
+            "/v1/audio/transcriptions" => "202 Accepted",
+            _ => "200 OK",
+        };
+        let (a, a_hits) = truncated_upstream(status).await;
+        let gateway = gateway(a, model).await;
+        let store = &gateway.store;
+        let db = gateway.directory.path().join("truncated.db");
+        let request = gateway.post(path);
+        let request = if path == "/v1/audio/transcriptions" {
+            request.multipart(
+                reqwest::multipart::Form::new()
+                    .text("model", model.to_owned())
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(vec![0]).file_name("sample.wav"),
+                    ),
+            )
+        } else {
+            request.json(&body)
+        };
+        let response = request.send().await.unwrap();
 
         assert_eq!(a_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(b_hits.0.lock().unwrap().len(), 0);
+        assert_eq!(gateway.fallback.0.lock().unwrap().len(), 0);
         assert_eq!(response.status(), expected_status);
         let body: Value = response.json().await.unwrap();
         let requests = store.requests().await.unwrap();
@@ -664,6 +707,148 @@ mod truncated_2xx {
         .await
         .unwrap();
         assert_eq!(usage, (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn interrupted_created_and_accepted_are_not_retried() {
+        check(
+            "/v1/images/generations",
+            "image",
+            json!({"model":"image","prompt":"sunset"}),
+            false,
+        )
+        .await;
+        check("/v1/audio/transcriptions", "whisper", Value::Null, false).await;
+    }
+
+    #[tokio::test]
+    async fn aux_json_preserves_created() {
+        const BODY: &str = r#"{ "data": [], "usage": {"prompt_tokens":3} }"#;
+        let address = serve(Router::new().fallback(any(|| async {
+            (
+                axum::http::StatusCode::CREATED,
+                [("content-type", "application/json")],
+                BODY,
+            )
+        })))
+        .await;
+        let gateway = gateway(address, "embedding").await;
+        let response = gateway
+            .post("/v1/embeddings")
+            .json(&json!({"model":"embedding","input":"hi"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), BODY.as_bytes());
+        let rows = gateway.store.requests().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, 3);
+        let attempts = gateway.store.attempts(&rows[0].id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, "success");
+    }
+
+    #[tokio::test]
+    async fn aux_no_content_has_no_entity() {
+        use axum::http::StatusCode;
+        for status in [StatusCode::NO_CONTENT, StatusCode::RESET_CONTENT] {
+            for json in [false, true] {
+                let address = serve(Router::new().fallback(any(move || async move {
+                    let mut response = status.into_response();
+                    if json {
+                        response
+                            .headers_mut()
+                            .insert("content-type", "application/json".parse().unwrap());
+                    }
+                    response
+                })))
+                .await;
+                let gateway = gateway(address, "embedding").await;
+                let response = gateway
+                    .post("/v1/embeddings")
+                    .json(&json!({"model":"embedding","input":"hi"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(!response.headers().contains_key("content-type"));
+                assert!(response.bytes().await.unwrap().is_empty());
+                assert_eq!(gateway.store.requests().await.unwrap()[0].status, "success");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_preserves_status_and_stream() {
+        for interrupt in [false, true] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let gate = release.clone();
+            let address = serve(Router::new().fallback(any(move || {
+                let gate = gate.clone();
+                async move {
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"first"));
+                        gate.notified().await;
+                        if interrupt {
+                            yield Err(std::io::Error::other("interrupted"));
+                        } else {
+                            yield Ok(axum::body::Bytes::from_static(b"last"));
+                        }
+                    };
+                    (
+                        axum::http::StatusCode::CREATED,
+                        [("content-type", "audio/mpeg")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }
+            })))
+            .await;
+            let gateway = gateway(address, "speech").await;
+            let mut response = gateway
+                .post("/v1/audio/speech")
+                .json(&json!({"model":"speech","input":"hello","voice":"alloy"}))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 201);
+            assert_eq!(response.headers()["content-type"], "audio/mpeg");
+            assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"first");
+            release.notify_one();
+            if interrupt {
+                assert!(response.bytes().await.is_err());
+            } else {
+                assert_eq!(response.bytes().await.unwrap().as_ref(), b"last");
+            }
+            assert!(gateway.fallback.0.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_created_response_is_not_retried() {
+        let address = serve(Router::new().fallback(any(|| async {
+            (
+                axum::http::StatusCode::CREATED,
+                [("content-type", "application/json")],
+                vec![b' '; 16 * 1024 * 1024 + 1],
+            )
+        })))
+        .await;
+        let gateway = gateway(address, "image").await;
+        let response = gateway
+            .post("/v1/images/generations")
+            .json(&json!({"model":"image","prompt":"sunset"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        assert!(gateway.fallback.0.lock().unwrap().is_empty());
+        let rows = gateway.store.requests().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(gateway.store.attempts(&rows[0].id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -927,10 +1112,11 @@ async fn settle(store: &Store) -> Vec<sepia_gateway::observability::RequestRecor
 async fn interrupted_binary_body_is_a_failed_attempt() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    // The upstream declares a longer body than it sends: the client keeps the
-    // bytes it got, and the record names the interrupted transfer.
+    // Close the short body only after the client has received the prefix.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = listener.local_addr().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
     tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
@@ -948,6 +1134,7 @@ async fn interrupted_binary_body_is_a_failed_attempt() {
             stream.read_exact(&mut vec![0; length]).await.unwrap();
             let reply = b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 8\r\nConnection: close\r\n\r\nID3";
             stream.get_mut().write_all(reply).await.unwrap();
+            gate.notified().await;
             stream.get_mut().shutdown().await.unwrap();
         }
     });
@@ -980,19 +1167,24 @@ async fn interrupted_binary_body_is_a_failed_attempt() {
     default_route(&store, vec![(provider.id, "tts-1".into())]).await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
-    let response = reqwest::Client::new()
+    let mut response = reqwest::Client::new()
         .post(format!("http://{address}/v1/audio/speech"))
         .bearer_auth(&plaintext)
         .json(&json!({"model":"tts-1","input":"hello","voice":"alloy"}))
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), b"ID3");
+    assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"ID3");
+    release.notify_one();
+    let error = response.bytes().await.unwrap_err();
+    assert!(!error.is_timeout(), "expected a truncated response body");
     let requests = settle(&store).await;
     assert_eq!(requests[0].status, "failed");
     let attempts = store.attempts(&requests[0].id).await.unwrap();
     assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
     assert_eq!(
         attempts[0].error.as_deref(),
         Some("upstream response body was interrupted")

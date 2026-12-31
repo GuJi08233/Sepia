@@ -17,7 +17,7 @@ use axum::{
     body::Bytes,
     extract::{Multipart, Path, State, connect_info::ConnectInfo},
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -553,23 +553,29 @@ async fn translations(
     forward(state, headers, peer.ip(), prepared).await
 }
 
-async fn task_row(store: &Store, client_key_id: i64, task_id: &str, kind: &str) -> Option<TaskRow> {
-    let row = sqlx::query(
+async fn task_row(
+    store: &Store,
+    client_key_id: i64,
+    task_id: &str,
+    kind: &str,
+) -> Result<Option<TaskRow>, sqlx::Error> {
+    let Some(row) = sqlx::query(
         "SELECT provider_id, provider_key_id, model, COALESCE(upstream_task_id, task_id) AS upstream_task_id, endpoint FROM auxiliary_tasks WHERE task_id = ? AND client_key_id = ? AND kind = ?",
     )
     .bind(task_id)
     .bind(client_key_id)
     .bind(kind)
     .fetch_optional(&store.pool)
-    .await
-    .ok()??;
-    Some(TaskRow {
-        provider_id: row.get("provider_id"),
-        provider_key_id: row.get("provider_key_id"),
-        model: row.get("model"),
-        upstream_task_id: row.get("upstream_task_id"),
-        endpoint: row.get("endpoint"),
-    })
+    .await? else {
+        return Ok(None);
+    };
+    Ok(Some(TaskRow {
+        provider_id: row.try_get("provider_id")?,
+        provider_key_id: row.try_get("provider_key_id")?,
+        model: row.try_get("model")?,
+        upstream_task_id: row.try_get("upstream_task_id")?,
+        endpoint: row.try_get("endpoint")?,
+    }))
 }
 async fn insert_task(
     store: &Store,
@@ -727,7 +733,13 @@ fn upstream_url(provider: &crate::Provider, prepared: &Prepared) -> String {
         format!("{base}/v1/{}", prepared.path)
     }
 }
+fn is_empty_success(status: StatusCode) -> bool {
+    matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)
+}
 fn passthrough(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -> Response {
+    if is_empty_success(status) {
+        return status.into_response();
+    }
     let mut response = Response::builder().status(status);
     if let Some(content_type) = content_type {
         response = response.header(header::CONTENT_TYPE, content_type);
@@ -752,21 +764,17 @@ fn stream_binary_response(
     if let Some(content_type) = content_type {
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
-    let body = futures_util::stream::unfold(
-        (upstream, inflight, Some(reply)),
+    let body = futures_util::stream::try_unfold(
+        (upstream, inflight, reply),
         |(mut upstream, inflight, reply)| async move {
-            let (reply, delivered) = match upstream.chunk().await {
-                Ok(Some(chunk)) => {
-                    return Some((Ok::<_, std::io::Error>(chunk), (upstream, inflight, reply)));
-                }
-                Ok(None) => (reply, true),
-                Err(_) => (reply, false),
+            let end = match upstream.chunk().await {
+                Ok(Some(chunk)) => return Ok(Some((chunk, (upstream, inflight, reply)))),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.without_url()),
             };
             drop(inflight);
-            if let Some(reply) = reply {
-                reply.settle(delivered).await;
-            }
-            None
+            reply.settle(end.is_ok()).await;
+            end
         },
     );
     match builder.body(axum::body::Body::from_stream(body)) {
@@ -903,6 +911,39 @@ fn build_request(
         .timeout(std::time::Duration::from_secs(300))
 }
 
+enum TaskFailure {
+    Read(&'static str),
+    MissingKey,
+}
+
+impl TaskFailure {
+    async fn respond(self, reserved: Option<(&crate::lifecycle::RequestGuard, &str)>) -> Response {
+        let (status, message) = match self {
+            Self::Read(stage) => {
+                if let Some((_, id)) = reserved {
+                    eprintln!("task read failed stage={stage} request_id={id}");
+                } else {
+                    eprintln!("task read failed stage={stage}");
+                }
+                (StatusCode::INTERNAL_SERVER_ERROR, "task lookup unavailable")
+            }
+            Self::MissingKey => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "submitting task key unavailable",
+            ),
+        };
+        if let Some((guard, _)) = reserved
+            && guard.complete("failed", 0, 0, None).await.is_err()
+        {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request settlement unavailable",
+            );
+        }
+        error(status, message)
+    }
+}
+
 async fn forward(
     state: AppState,
     headers: HeaderMap,
@@ -926,13 +967,18 @@ async fn forward_inner(
         Ok(token) => token,
         Err(status) => return error(status, "invalid or missing API credentials"),
     };
+    let polling = prepared.required_task.is_some() || !prepared.batch_tasks.is_empty();
     let client = match state.store.authenticate_client(&token).await {
         Ok(Some(client)) => client,
+        Err(_) if polling => return TaskFailure::Read("authentication").respond(None).await,
         _ => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
     };
     let policy = match state.store.client_policy(client.id).await {
         Ok(policy) => policy,
         Err(_) => {
+            if polling {
+                eprintln!("task read failed stage=client_policy");
+            }
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "client policy unavailable",
@@ -945,52 +991,45 @@ async fn forward_inner(
     }
     // Every task is authorized before any upstream request. Batches may not
     // mix submitting channels because a single upstream cannot serve them.
-    let mut pinned = None;
+    let mut pinned: Option<TaskRow> = None;
     let mut task_mappings = Vec::new();
-    if let Some(task_id) = &prepared.required_task {
-        let kind = if prepared.suno { "suno" } else { "video" };
-        let Some(task) = task_row(&state.store, client.id, task_id, kind).await else {
-            return error(StatusCode::NOT_FOUND, "unknown task");
+    let kind = if prepared.suno { "suno" } else { "video" };
+    for task_id in prepared.required_task.iter().chain(&prepared.batch_tasks) {
+        let task = match task_row(&state.store, client.id, task_id, kind).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return error(StatusCode::NOT_FOUND, "unknown task"),
+            Err(_) => return TaskFailure::Read("task").respond(None).await,
         };
-        let Some(path) = task_poll_path(&prepared.path, &task.upstream_task_id) else {
-            return error(
-                StatusCode::BAD_GATEWAY,
-                "upstream task identifier cannot be polled",
-            );
-        };
-        prepared.path = path;
-        task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
-        pinned = Some(task);
-    } else {
-        for task_id in &prepared.batch_tasks {
-            let Some(task) = task_row(&state.store, client.id, task_id, "suno").await else {
-                return error(StatusCode::NOT_FOUND, "unknown task");
+        if prepared.required_task.is_some() {
+            let Some(path) = task_poll_path(&prepared.path, &task.upstream_task_id) else {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream task identifier cannot be polled",
+                );
             };
-            task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
-            if let Some(first) = &pinned {
-                if first.provider_id != task.provider_id
-                    || first.provider_key_id != task.provider_key_id
-                    || first.model != task.model
-                    || first.endpoint != task.endpoint
-                {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        "batch tasks must use the same submitting channel",
-                    );
-                }
-            } else {
-                pinned = Some(task);
+            prepared.path = path;
+        }
+        task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
+        if let Some(first) = &pinned {
+            if first.provider_id != task.provider_id
+                || first.provider_key_id != task.provider_key_id
+                || first.model != task.model
+                || first.endpoint != task.endpoint
+            {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "batch tasks must use the same submitting channel",
+                );
             }
+        } else {
+            pinned = Some(task);
         }
     }
     if pinned
         .as_ref()
         .is_some_and(|task| task.endpoint.is_some() && task.provider_key_id.is_none())
     {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "submitting task key unavailable",
-        );
+        return TaskFailure::MissingKey.respond(None).await;
     }
     let model = match pinned.as_ref().map(|task| task.model.clone()) {
         Some(model) => model,
@@ -1160,6 +1199,7 @@ async fn forward_inner(
         guard.reject("failed").await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
     }
+    let reserved = Some((&guard, request_id.as_str()));
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
@@ -1201,13 +1241,12 @@ async fn forward_inner(
             if !provider.protocol.is_openai() {
                 continue;
             }
-            if !state
-                .store
-                .provider_allowed(client.id, provider.id)
-                .await
-                .unwrap_or(false)
-            {
-                continue;
+            match state.store.provider_allowed(client.id, provider.id).await {
+                Ok(true) => {}
+                Err(_) if polling => {
+                    return TaskFailure::Read("permission").respond(reserved).await;
+                }
+                _ => continue,
             }
             // New tasks retain the exact submitting address, even after edits.
             // Legacy rows have no snapshot and retain their key/address lookup.
@@ -1218,6 +1257,9 @@ async fn forward_inner(
                 }],
                 None => match state.store.provider_endpoints(provider.id).await {
                     Ok(addresses) if !addresses.is_empty() => addresses,
+                    Err(_) if polling => {
+                        return TaskFailure::Read("endpoints").respond(reserved).await;
+                    }
                     _ => vec![crate::store::ProviderEndpoint {
                         id: 0,
                         endpoint: provider.endpoint.clone(),
@@ -1229,17 +1271,15 @@ async fn forward_inner(
                 .filter(|_| pinned.as_ref().is_none_or(|task| task.endpoint.is_none()))
             {
                 Some(key_id) => {
-                    let owner = state
-                        .store
-                        .provider_keys(provider.id)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|key| key.id == *key_id)
-                        .and_then(|key| key.endpoint_id);
+                    let Ok(keys) = state.store.provider_keys(provider.id).await else {
+                        return TaskFailure::Read("key_owner").respond(reserved).await;
+                    };
+                    let Some(key) = keys.into_iter().find(|key| key.id == *key_id) else {
+                        return TaskFailure::MissingKey.respond(reserved).await;
+                    };
                     addresses
                         .into_iter()
-                        .filter(|address| owner.is_none_or(|owner| owner == address.id))
+                        .filter(|address| key.endpoint_id.is_none_or(|owner| owner == address.id))
                         .collect()
                 }
                 None => addresses,
@@ -1258,15 +1298,18 @@ async fn forward_inner(
                     let (key_id, secret) = match pinned_key {
                         Some(key_id) => match state
                             .store
-                            .upstream_key_by_id(provider.id, *key_id, &state.keys)
+                            .optional_upstream_key_by_id(provider.id, *key_id, &state.keys)
                             .await
                         {
-                            Ok(secret) => (*key_id, secret),
-                            Err(_) => continue 'addresses,
+                            Ok(Some(secret)) => (*key_id, secret),
+                            Ok(None) => return TaskFailure::MissingKey.respond(reserved).await,
+                            Err(_) => {
+                                return TaskFailure::Read("submitting_key").respond(reserved).await;
+                            }
                         },
                         None => {
                             let health = state.key_health.lock().await;
-                            match state
+                            let selected = state
                                 .store
                                 .upstream_key_for_attempt_excluding(
                                     provider.id,
@@ -1278,9 +1321,13 @@ async fn forward_inner(
                                     &mut next_ready,
                                     &state.keys,
                                 )
-                                .await
-                            {
+                                .await;
+                            drop(health);
+                            match selected {
                                 Ok(Some(key)) => key,
+                                Err(_) if polling => {
+                                    return TaskFailure::Read("legacy_key").respond(reserved).await;
+                                }
                                 _ => continue 'addresses,
                             }
                         }
@@ -1529,7 +1576,9 @@ async fn forward_inner(
                         // every other status returned above as a terminal error.
                         continue 'addresses;
                     }
-                    if prepared.task_kind.is_none()
+                    // A bodyless response may never be polled. Settle it before returning.
+                    if !is_empty_success(status)
+                        && prepared.task_kind.is_none()
                         && !content_type
                             .as_deref()
                             .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
@@ -1539,7 +1588,7 @@ async fn forward_inner(
                             .set_request_details(&request_id, request_first_byte_ms, 0, 0, 0)
                             .await;
                         return stream_binary_response(
-                            StatusCode::OK,
+                            status,
                             content_type.as_deref(),
                             response,
                             _inflight,
@@ -1630,7 +1679,12 @@ async fn forward_inner(
                     // binding error is terminal and must never resubmit it.
                     let mut binding_guard = None;
                     let mut binding = if let Some(kind) = prepared.task_kind {
-                        match value.as_ref().and_then(extract_task_id) {
+                        // A 204/205 cannot deliver a mapped ID, even if the upstream sent one.
+                        match value
+                            .as_ref()
+                            .filter(|_| !is_empty_success(status))
+                            .and_then(extract_task_id)
+                        {
                             None => Err((
                                 StatusCode::BAD_GATEWAY,
                                 "upstream task response has no task identifier; upstream task may already exist",
@@ -1777,7 +1831,7 @@ async fn forward_inner(
                     if let Some(binding_guard) = binding_guard.as_mut() {
                         binding_guard.keep();
                     }
-                    return passthrough(StatusCode::OK, content_type.as_deref(), bytes);
+                    return passthrough(status, content_type.as_deref(), bytes);
                 }
             }
         }
@@ -1817,7 +1871,12 @@ async fn forward_inner(
         let _ = guard.complete("quota_denied", 0, 0, None).await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
-    let _ = guard.complete("failed", 0, 0, None).await;
+    if guard.complete("failed", 0, 0, None).await.is_err() {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "request settlement unavailable",
+        );
+    }
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "no upstream candidate available",
