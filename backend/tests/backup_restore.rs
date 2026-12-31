@@ -26,9 +26,14 @@ const POSTGRES_URL: &str = "SEPIA_TEST_POSTGRES_URL";
 const MYSQL_URL: &str = "SEPIA_TEST_MYSQL_URL";
 
 /// Freezes and drains like the live gateway but never restarts the process.
-/// Since nothing restarts it, the freeze ends with the run: the state is left
-/// open, as the restarted process would be.
-struct TestRuntime;
+/// A simulated successful restart releases the freeze. Failure tests keep
+/// admission closed until they explicitly exercise startup recovery.
+#[derive(Default, Clone)]
+struct TestRuntime {
+    block_starting: Option<std::path::PathBuf>,
+    fail_restart: bool,
+    attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl sepia_gateway::database_admin::TransitionRuntime for TestRuntime {
     type Operation = sepia_gateway::maintenance::OperationGuard;
@@ -50,14 +55,27 @@ impl sepia_gateway::database_admin::TransitionRuntime for TestRuntime {
     }
 
     fn keep_closed(&self, freeze: Self::Freeze) {
-        drop(freeze);
+        if self.fail_restart {
+            freeze.keep_closed();
+        }
+        if let Some(path) = &self.block_starting {
+            std::fs::rename(path, path.with_extension("previous")).unwrap();
+            std::fs::create_dir(path).unwrap();
+        }
     }
 
     fn restart<'a>(
         &'a self,
         _state: &'a AppState,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async { Ok(()) })
+        self.attempted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if self.fail_restart {
+                return Err("restart unavailable".into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -137,6 +155,14 @@ async fn create_backup(state: &AppState, include_bodies: bool) -> backup::Backup
 /// Registers an archive file with `state` and restores it exactly as the
 /// management endpoint does, minus the process restart.
 async fn restore_archive(state: &AppState, archive: &Path) -> restore::RestoreState {
+    restore_archive_with_hook(state, archive, || {}).await
+}
+
+async fn restore_archive_with_hook(
+    state: &AppState,
+    archive: &Path,
+    after_begin: impl FnOnce(),
+) -> restore::RestoreState {
     let uploads = state.data_directory.join("backups");
     std::fs::create_dir_all(&uploads).unwrap();
     let upload = uploads.join(".test-upload.part");
@@ -156,9 +182,10 @@ async fn restore_archive(state: &AppState, archive: &Path) -> restore::RestoreSt
         .unwrap();
     let operation = state.maintenance().try_operation().unwrap();
     let started = restore::begin_restore(&state.data_directory, &record.id).unwrap();
+    after_begin();
     restore::run_restore(
         state.clone(),
-        TestRuntime,
+        TestRuntime::default(),
         started,
         snapshot,
         metadata.master_key(),
@@ -166,6 +193,19 @@ async fn restore_archive(state: &AppState, archive: &Path) -> restore::RestoreSt
         operation,
     )
     .await
+}
+
+#[test]
+fn unreadable_staging_blocks_restore_before_a_record_is_written() {
+    let target = private_tempdir();
+    let dir = target.path();
+    let staged = dir.join("restore-staged-master-key");
+    std::fs::create_dir(&staged).unwrap();
+
+    let error = restore::begin_restore(dir, "next").err();
+    assert_eq!(error.as_deref(), Some("staged master key is unreadable"));
+    assert!(restore::read_restore_state(dir).unwrap().is_none());
+    assert!(staged.is_dir());
 }
 
 async fn assert_seeded(store: &Store, keys: &KeyStore, name: &str) {
@@ -925,16 +965,107 @@ async fn import_finish_runs_as_a_job() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recovery_import_hands_the_console_a_restore_id() {
+async fn a_recovery_import_rejects_unreadable_staged_key_before_restore_id() {
+    // With an unreadable staged-key directory already present before import,
+    // preflight fails cleanly before any restore record is created.
+    let target = private_tempdir();
+    std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
+    let target_store = Store::connect(&target.path().join("sepia.db"))
+        .await
+        .unwrap();
     let (_source, bytes) = archive_of("From the old machine").await;
-    // A gateway without an administrator, with its own master key and a
-    // directory where the restore would stage the backup's key: the restore
-    // stops there, before the database is touched and before the restart a
-    // finished restore ends with.
+    let target_keys = KeyStore::from_backup_master([9; 32]);
+    let mut target_state = state_for(target_store, target.path(), target_keys.clone()).await;
+    target_state
+        .store
+        .verify_keystore(&target_keys)
+        .await
+        .unwrap();
+    let token = "sepia_bootstrap_restore";
+    target_state.bootstrap_token = token.into();
+    let base = serve(target_state.clone()).await;
+    let client = reqwest::Client::new();
+    let begun: Value = client
+        .post(format!("{base}/api/v1/backups/import/begin"))
+        .json(&json!({"total_bytes": bytes.len(), "token": token}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload = begun["upload_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("begun={begun}"))
+        .to_string();
+    let accepted: Value = client
+        .post(format!(
+            "{base}/api/v1/backups/import/chunk?upload_id={upload}&offset=0"
+        ))
+        .header("x-sepia-bootstrap-token", token)
+        .body(bytes)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(accepted["bytes"].as_u64().unwrap() > 0);
+    let finished = client
+        .post(format!("{base}/api/v1/backups/import/finish"))
+        .json(&json!({"upload_id": upload, "recovery_password": RECOVERY_PHRASE, "token": token}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished.status(), 202, "{}", finished.text().await.unwrap());
+    let mut job: Value = finished.json().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while job["phase"] == "importing" {
+        assert!(std::time::Instant::now() < deadline, "import stuck: {job}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job = client
+            .get(import_status_path(&base, &upload))
+            .header("x-sepia-bootstrap-token", token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert_eq!(job["error"], "staged master key is unreadable", "{job}");
+    assert!(job["restore_id"].is_null(), "{job}");
+    assert!(!target_state.store.initialized().await.unwrap());
+    assert_staging_is_empty(target.path(), &upload);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_import_staging_failure_after_preflight() {
     let target = private_tempdir();
     let target_store = Store::connect(&target.path().join("sepia.db"))
         .await
         .unwrap();
+    // Hold the drain open until preflight has passed and admission is frozen.
+    // Staging must fail before the live runtime can commit and restart.
+    let maintenance = target_store.maintenance();
+    let activity = maintenance.try_activity().unwrap();
+    let block_staging = async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !maintenance.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovery restore did not enter maintenance");
+        std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
+        drop(activity);
+    };
+    tokio::join!(run_recovery_import(&target, target_store), block_staging);
+}
+
+async fn run_recovery_import(target: &tempfile::TempDir, target_store: Store) {
+    let (_source, bytes) = archive_of("From the old machine").await;
     let target_keys = KeyStore::from_backup_master([9; 32]);
     let mut target_state = state_for(target_store, target.path(), target_keys.clone()).await;
     target_state
@@ -943,7 +1074,6 @@ async fn a_recovery_import_hands_the_console_a_restore_id() {
         .await
         .unwrap();
     target_state.bootstrap_token = "sepia_bootstrap_restore".into();
-    std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
     let base = serve(target_state.clone()).await;
     let client = reqwest::Client::new();
     let token = "sepia_bootstrap_restore";
@@ -1145,10 +1275,15 @@ async fn a_failed_key_stage_lifts_the_maintenance_freeze() {
         .bootstrap("newadmin", ADMIN_PASSWORD, "t", "t")
         .await
         .unwrap();
-    std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
-
-    let outcome = restore_archive(&target_state, &archive).await;
+    let outcome = restore_archive_with_hook(&target_state, &archive, || {
+        std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
+    })
+    .await;
     assert_eq!(outcome.phase, "failed", "{}", outcome.message);
+    assert_eq!(
+        outcome.message,
+        "database configuration file could not be replaced"
+    );
     let users = target_state.store.users().await.unwrap();
     assert_eq!(users.len(), 1, "the backup's administrator must not arrive");
     assert_eq!(users[0].username, "newadmin");
@@ -1354,6 +1489,11 @@ async fn server_round_trip(kind: database::DatabaseKind, base_url: &str) {
     assert_eq!(outcome.phase, "starting", "{}", outcome.message);
     assert_seeded(&server.store, &server.keys, "Server").await;
 
+    let pending = restore::resume_restore(server_dir.path(), &server.store)
+        .await
+        .unwrap();
+    restore::finish_restore(&server, pending).await.unwrap();
+
     // 2. The same archive restores into a plain SQLite gateway.
     let sqlite_dir = private_tempdir();
     let sqlite_store = Store::connect(&sqlite_dir.path().join("sepia.db"))
@@ -1375,4 +1515,278 @@ async fn server_round_trip(kind: database::DatabaseKind, base_url: &str) {
     assert_seeded(&server.store, &server.keys, "Server").await;
 
     isolated.drop().await;
+}
+
+async fn run_snapshot(
+    state: &AppState,
+    runtime: TestRuntime,
+    record: restore::RestoreState,
+    settings: Option<backup::ArchiveSettings>,
+) -> restore::RestoreState {
+    let mut state = state.clone();
+    let master = rand::random();
+    state.keys = KeyStore::from_backup_master(master);
+    let snapshot = state.data_directory.join("snapshot.db");
+    restore::snapshot_from_store(&state.store, &snapshot, true)
+        .await
+        .unwrap();
+    let operation = state.maintenance().try_operation().unwrap();
+    let outcome = restore::run_restore(
+        state.clone(),
+        runtime,
+        record,
+        snapshot.clone(),
+        master,
+        settings,
+        operation,
+    )
+    .await;
+    assert!(!snapshot.exists());
+    outcome
+}
+
+#[tokio::test]
+async fn importing_write_failure_releases_admission_and_reports_failure_in_memory() {
+    let dir = private_tempdir();
+    let store = Store::connect(&dir.path().join("sepia.db")).await.unwrap();
+    let state = state_for(store, dir.path(), KeyStore::testing()).await;
+    let record = restore::begin_restore(dir.path(), "archive").unwrap();
+    let path = dir.path().join("restore-transition.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let runtime = TestRuntime::default();
+    let outcome = run_snapshot(&state, runtime.clone(), record, None).await;
+    assert_eq!(outcome.phase, "failed");
+    assert!(!state.maintenance().is_closed());
+    assert!(!runtime.attempted.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        restore::restore_status(&state, &outcome.id)
+            .await
+            .unwrap()
+            .phase,
+        "failed"
+    );
+    std::fs::remove_dir(path).unwrap();
+    assert!(restore::begin_restore(dir.path(), "archive").is_ok());
+}
+
+#[tokio::test]
+async fn missing_starting_and_complete_writes_recover_from_the_same_receipt() {
+    let dir = private_tempdir();
+    let store = Store::connect(&dir.path().join("sepia.db")).await.unwrap();
+    let state = state_for(store, dir.path(), KeyStore::testing()).await;
+    let record = restore::begin_restore(dir.path(), "archive").unwrap();
+    let path = dir.path().join("restore-transition.json");
+    let runtime = TestRuntime {
+        block_starting: Some(path.clone()),
+        ..Default::default()
+    };
+    let settings = backup::ArchiveSettings {
+        config: Some(Vec::new()),
+        ..Default::default()
+    };
+    let outcome = run_snapshot(&state, runtime.clone(), record, Some(settings)).await;
+    assert_eq!(outcome.phase, "starting");
+    assert!(runtime.attempted.load(std::sync::atomic::Ordering::SeqCst));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("previous"), &path).unwrap();
+    assert_eq!(
+        restore::read_restore_state(dir.path())
+            .unwrap()
+            .unwrap()
+            .phase,
+        "importing"
+    );
+    let other = Store::connect(&dir.path().join("other.db")).await.unwrap();
+    assert!(restore::resume_restore(dir.path(), &other).await.is_err());
+    let pending = restore::resume_restore(dir.path(), &state.store)
+        .await
+        .unwrap();
+    assert!(pending.is_some());
+    std::fs::rename(&path, path.with_extension("previous")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    restore::finish_restore(&state, pending).await.unwrap();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("previous"), &path).unwrap();
+
+    let config = dir.path().join("backup-config.json");
+    assert_eq!(std::fs::metadata(&config).unwrap().len(), 0);
+    std::fs::write(&config, b"{}").unwrap();
+    let staging = dir.path().join(format!(".restore-settings-{}", outcome.id));
+    assert!(staging.is_dir());
+
+    // Simulate a fresh process without the in-memory fallback.
+    let state = state_for(state.store.clone(), dir.path(), KeyStore::testing()).await;
+    assert_eq!(
+        restore::restore_status(&state, &outcome.id)
+            .await
+            .unwrap()
+            .phase,
+        "complete"
+    );
+    assert!(
+        restore::restore_status(&state, &hex::encode(rand::random::<[u8; 16]>()))
+            .await
+            .is_none()
+    );
+    assert!(restore::begin_restore(dir.path(), "archive").is_err());
+    let pending = restore::resume_restore(dir.path(), &state.store)
+        .await
+        .unwrap();
+    restore::finish_restore(&state, pending).await.unwrap();
+    assert!(!staging.exists());
+    assert!(std::fs::read(config).unwrap() == b"{}");
+    assert_eq!(
+        restore::read_restore_state(dir.path())
+            .unwrap()
+            .unwrap()
+            .phase,
+        "complete"
+    );
+    assert!(
+        restore::resume_restore(dir.path(), &state.store)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn restart_failure_keeps_the_commit_for_the_next_start() {
+    let dir = private_tempdir();
+    let store = Store::connect(&dir.path().join("sepia.db")).await.unwrap();
+    let state = state_for(store, dir.path(), KeyStore::testing()).await;
+    let record = restore::begin_restore(dir.path(), "archive").unwrap();
+    let runtime = TestRuntime {
+        fail_restart: true,
+        ..Default::default()
+    };
+    let outcome = run_snapshot(&state, runtime.clone(), record, None).await;
+    assert!(runtime.attempted.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(outcome.phase, "pending");
+    assert!(state.maintenance().is_closed());
+    let pending = restore::resume_restore(dir.path(), &state.store)
+        .await
+        .unwrap();
+    restore::finish_restore(&state, pending).await.unwrap();
+    assert_eq!(
+        restore::read_restore_state(dir.path())
+            .unwrap()
+            .unwrap()
+            .phase,
+        "complete"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_settings_group_stays_offline_until_every_file_can_be_replayed() {
+    for blocked in ["backup-config.json", "backup-remote.json"] {
+        let dir = private_tempdir();
+        let root = dir.path();
+        let store = Store::connect(&root.join("sepia.db")).await.unwrap();
+        let state = state_for(store, root, KeyStore::testing()).await;
+        let record = restore::begin_restore(root, "archive").unwrap();
+        let staging = root.join(format!(".restore-settings-{}", record.id));
+        let config = root.join("backup-config.json");
+        let remote = root.join("backup-remote.json");
+        let obstacle = root.join(blocked);
+        std::fs::create_dir(&obstacle).unwrap();
+        let settings = backup::ArchiveSettings {
+            recovery: Some(Vec::new()),
+            config: Some(b"{}".to_vec()),
+            remote: Some(b"[]".to_vec()),
+        };
+        let progress = root.join("restore-transition.json");
+        let runtime = TestRuntime {
+            fail_restart: true,
+            block_starting: (obstacle == remote).then(|| progress.clone()),
+            ..Default::default()
+        };
+        let outcome = run_snapshot(&state, runtime.clone(), record, Some(settings)).await;
+        assert!(state.maintenance().is_closed());
+        assert!(!runtime.attempted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(outcome.phase, "pending");
+        assert_eq!(
+            restore::restore_status(&state, &outcome.id)
+                .await
+                .unwrap()
+                .phase,
+            "pending"
+        );
+        assert!(backup::recovery_configured(root));
+        if obstacle == remote {
+            assert!(std::fs::read(&config).unwrap() == b"{}");
+            std::fs::remove_dir(&progress).unwrap();
+            std::fs::rename(progress.with_extension("previous"), &progress).unwrap();
+        } else {
+            assert!(!remote.exists());
+        }
+
+        backup::remove_interrupted_work(root);
+        assert!(staging.is_dir());
+        assert!(restore::resume_restore(root, &state.store).await.is_err());
+        assert!(restore::begin_restore(root, "archive").is_err());
+        std::fs::remove_dir(obstacle).unwrap();
+        std::fs::write(&config, b"[]").unwrap();
+        let pending = restore::resume_restore(root, &state.store).await.unwrap();
+        assert!(pending.is_some());
+        assert!(std::fs::read(&config).unwrap() == b"{}");
+        assert!(std::fs::read(remote).unwrap() == b"[]");
+
+        // A crash after applied must not repeat the writes.
+        std::fs::write(&config, b"[]").unwrap();
+        let pending = restore::resume_restore(root, &state.store).await.unwrap();
+        restore::finish_restore(&state, pending).await.unwrap();
+        assert!(std::fs::read(config).unwrap() == b"[]");
+        assert!(!staging.exists());
+        assert_eq!(
+            restore::read_restore_state(root).unwrap().unwrap().phase,
+            "complete"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refused_receipt_rolls_back_before_any_settings_are_published() {
+    use sqlx::Connection;
+    let dir = private_tempdir();
+    let root = dir.path();
+    let path = root.join("sepia.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = state_for(store, root, KeyStore::testing()).await;
+    let mut connection = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_receipt BEFORE INSERT ON sepia_restore_receipt BEGIN SELECT RAISE(IGNORE); END")
+        .execute(&mut connection).await.unwrap();
+    let config = root.join("backup-config.json");
+    std::fs::write(&config, b"{}").unwrap();
+    let settings = backup::ArchiveSettings {
+        config: Some(Vec::new()),
+        ..Default::default()
+    };
+    let record = restore::begin_restore(root, "archive").unwrap();
+    let runtime = TestRuntime {
+        fail_restart: true,
+        ..Default::default()
+    };
+    let outcome = run_snapshot(&state, runtime.clone(), record, Some(settings)).await;
+    assert_eq!(outcome.phase, "failed");
+    assert!(!runtime.attempted.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!state.maintenance().is_closed());
+    assert!(std::fs::read(config).unwrap() == b"{}");
+    assert!(
+        !root
+            .join(format!(".restore-settings-{}", outcome.id))
+            .exists()
+    );
+    assert!(
+        restore::resume_restore(root, &state.store)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(restore::begin_restore(root, "archive").is_ok());
 }

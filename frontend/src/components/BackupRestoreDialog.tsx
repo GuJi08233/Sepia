@@ -22,7 +22,7 @@ import { useTranslation } from '../workspace'
 import { Field, Modal } from './UI'
 
 type Mode = 'import' | 'existing' | 'recovery'
-type Step = 'form' | 'uploading' | 'restoring' | 'waiting' | 'importUnknown' | 'failed'
+type Step = 'form' | 'uploading' | 'restoring' | 'waiting' | 'pending' | 'importUnknown' | 'failed'
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -109,6 +109,11 @@ export function BackupRestoreDialog({
       if (signal.aborted) return
       if (!state) continue
       phase = state.phase
+      if (phase === 'pending') {
+        setStep('pending')
+        setFailure(state.message)
+        return
+      }
       if (phase === 'failed') {
         setStep('failed')
         setFailure(state.message)
@@ -354,18 +359,27 @@ export function BackupRestoreDialog({
           </div>
         </div>
       )}
-      {step === 'failed' && (
+      {(step === 'pending' || step === 'failed') && (
         <div className="backup-restore-progress" role="alert">
-          <p className="database-error">{t('backupRestoreFailed', { message: failure })}</p>
+          {step === 'pending' ? (
+            <>
+              <p>{t(restorePhaseKey('pending'))}</p>
+              <p className="setting-note">{failure}</p>
+            </>
+          ) : (
+            <p className="database-error">{t('backupRestoreFailed', { message: failure })}</p>
+          )}
           <div className="dialog-actions">
-            {timedOut && restoreId && (
+            {(timedOut || step === 'pending') && restoreId && (
               <button type="button" className="button primary" onClick={() => void keepWaiting()} disabled={busy}>
-                {t('backupRestoreKeepWaiting')}
+                {t(step === 'pending' ? 'backupRestoreRecheck' : 'backupRestoreKeepWaiting')}
               </button>
             )}
-            <button type="button" className="button secondary" onClick={() => setStep('form')} disabled={busy}>
-              {t('backupRestoreBack')}
-            </button>
+            {step === 'failed' && !timedOut && (
+              <button type="button" className="button secondary" onClick={() => setStep('form')} disabled={busy}>
+                {t('backupRestoreBack')}
+              </button>
+            )}
             <button type="button" className="button primary" onClick={onClose}>
               {t('backupRestoreClose')}
             </button>

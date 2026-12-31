@@ -1020,7 +1020,11 @@ async fn backup_recovery_setup(
             state.keys.clone(),
             input.recovery_password.clone(),
         );
+        // Cancelling the request does not stop spawn_blocking. Keep the
+        // restore drain open until the worker finishes replacing the file.
+        let activity = state.maintenance().track();
         crate::backup::blocking(move || {
+            let _activity = activity;
             crate::backup::configure_recovery(&directory, &keys, &phrase)
         })
         .await
@@ -1208,12 +1212,19 @@ pub(crate) async fn start_restore(
     let _ = std::fs::remove_file(&snapshot);
     // The record precedes the task: the console follows the restore through
     // it from the decrypt on, whatever ends it.
-    let record = crate::restore::begin_restore(&state.data_directory, backup_id)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    crate::restore::check_previous(&state)
+        .await
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
+    let record = crate::restore::begin_restore_with_jobs(
+        &state.data_directory,
+        backup_id,
+        &state.backup_jobs,
+    )
+    .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let restore_id = record.id.clone();
     let recovery_password = recovery_password.to_string();
     tokio::spawn(async move {
-        let _ = crate::restore::restore_archive(
+        let outcome = crate::restore::restore_archive(
             state,
             crate::database_admin::LiveRuntime,
             record,
@@ -1223,6 +1234,11 @@ pub(crate) async fn start_restore(
             operation,
         )
         .await;
+        match outcome.phase.as_str() {
+            "failed" => eprintln!("restore stopped before commit"),
+            "pending" => eprintln!("restore needs startup recovery. Do not repeat the import."),
+            _ => {}
+        }
     });
     Ok(restore_id)
 }
@@ -1396,13 +1412,15 @@ async fn backup_restore(
     }
 }
 
-/// `GET /backups/restore/{id}` — progress by 256-bit id only, readable while
+/// `GET /backups/restore/{id}` — progress by restore id only, readable while
 /// the gateway freezes and restarts. Carries no connection or key material.
 async fn backup_restore_status(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match crate::restore::read_restore_state(&state.data_directory) {
-        Ok(Some(record)) if valid_upload_id(&id) && record.id == id => Json(record).into_response(),
-        _ => error(StatusCode::NOT_FOUND, "restore not found"),
+    if valid_upload_id(&id)
+        && let Some(record) = crate::restore::restore_status(&state, &id).await
+    {
+        return Json(record).into_response();
     }
+    error(StatusCode::NOT_FOUND, "restore not found")
 }
 
 async fn backup_delete(
@@ -5265,6 +5283,49 @@ async fn cancel_proxy_subscription_refresh(
             "no proxy subscription refresh in progress",
         ),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_recovery_setup_still_holds_the_restore_drain() {
+    use futures_util::FutureExt;
+    use std::time::Duration;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let store = crate::Store::connect(&root.path().join("sepia.db"))
+                .await
+                .unwrap();
+            let mut state = AppState::for_testing(store).await;
+            state.data_directory = root.path().to_owned();
+
+            // Queue the write behind the only blocking worker, then drop
+            // the handler before the write can start.
+            let (release, wait) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let request = backup_recovery_setup(
+                State(state.clone()),
+                Extension(AdminSession {
+                    username: String::new(),
+                    role: UserRole::Admin,
+                }),
+                Json(BackupRecoveryInput {
+                    recovery_password: hex::encode(rand::random::<[u8; 16]>()),
+                }),
+            );
+            assert!(request.now_or_never().is_none());
+            let mut drain = Box::pin(state.maintenance().enter(Duration::from_secs(30)));
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let _freeze = drain.await.unwrap();
+            assert!(crate::backup::recovery_configured(root.path()));
+        });
 }
 
 #[cfg(test)]

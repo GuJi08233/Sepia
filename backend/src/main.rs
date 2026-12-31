@@ -132,7 +132,9 @@ async fn main() -> Result<(), String> {
         state,
         _database_guard,
         _epoch_ticker,
+        pending_restore,
     } = startup;
+    sepia_gateway::restore::finish_restore(&state, pending_restore).await?;
     start_background(&state);
     println!(
         "Sepia gateway listening on http://{}",
@@ -166,6 +168,7 @@ fn frontend_directory() -> Result<PathBuf, String> {
 }
 
 struct Startup {
+    pending_restore: Option<sepia_gateway::restore::PendingRestore>,
     listener: tokio::net::TcpListener,
     state: AppState,
     _database_guard: Option<db_settings::DatabaseLock>,
@@ -182,7 +185,7 @@ async fn start_gateway(
     switching: bool,
 ) -> Result<Startup, String> {
     let key_source = KeyStore::source(directory)?;
-    let mut keys = KeyStore::load(&key_source, directory)?;
+    let keys = KeyStore::load(&key_source, directory)?;
     let (config, _) = db_settings::effective_config(directory)?;
     if switching {
         db_settings::preflight(&config, directory, &keys, "connect").await?;
@@ -194,32 +197,8 @@ async fn start_gateway(
     // An upload the previous process left running is never resumed, so a
     // record still waiting for it is settled as failed here.
     sepia_gateway::backup::fail_interrupted_uploads(directory);
-    // A restore that committed its database but did not finish installing
-    // the backup's master key leaves that key staged in the data directory.
-    // The database decides which key is right: when its marker opens with the
-    // staged key the restore committed and the key is installed. The file is
-    // only removed once that decision could actually be made, so a start
-    // that cannot reach the database leaves it for the next one.
-    if let Some(staged) = sepia_gateway::backup::read_staged_master_key(directory)? {
-        let candidate = KeyStore::from_backup_master(staged);
-        if db_settings::verify_existing_keystore(&config, directory, &candidate)
-            .await
-            .is_ok_and(|marker| marker)
-        {
-            KeyStore::install(&key_source, staged)?;
-            keys = candidate;
-            let _ = sepia_gateway::backup::clear_staged_master_key(directory);
-        } else if db_settings::verify_existing_keystore(&config, directory, &keys)
-            .await
-            .is_ok()
-        {
-            // The database was read and does not use the staged key: the
-            // restore never committed, so the staged key is stale.
-            let _ = sepia_gateway::backup::clear_staged_master_key(directory);
-        }
-    }
-    db_settings::verify_existing_keystore(&config, directory, &keys).await?;
-    sepia_gateway::restore::finish_restore(directory)?;
+    let keys =
+        sepia_gateway::restore::startup_keystore(directory, &config, &key_source, keys).await?;
     let store = sepia_gateway::Store::connect_url(&db_settings::resolve_url(&config, directory)?)
         .await
         .map_err(|error| {
@@ -229,6 +208,7 @@ async fn start_gateway(
             )
         })?;
     store.verify_keystore(&keys).await?;
+    let pending_restore = sepia_gateway::restore::resume_restore(directory, &store).await?;
     store
         .recover_orphaned_requests()
         .await
@@ -318,6 +298,7 @@ async fn start_gateway(
         backup_import_jobs: Default::default(),
     };
     Ok(Startup {
+        pending_restore,
         listener,
         state,
         _database_guard: database_guard,
@@ -505,12 +486,7 @@ fn start_background(state: &AppState) {
     let backup_state = state.clone();
     tokio::spawn(async move {
         loop {
-            if sepia_gateway::backup::scheduler_tick_due(
-                &backup_state.data_directory,
-                chrono::Local::now().naive_local(),
-            ) && let Err(message) =
-                sepia_gateway::backup::create_scheduled_backup(&backup_state).await
-            {
+            if let Err(message) = sepia_gateway::backup::scheduler_tick(&backup_state).await {
                 eprintln!("scheduled backup failed: {message}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;

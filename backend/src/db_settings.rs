@@ -58,7 +58,12 @@ static KNOWN_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
     }
     known
 });
-const BOOKKEEPING_TABLES: &[&str] = &["_sqlx_migrations", "sepia_write_lock", "keystore_metadata"];
+const BOOKKEEPING_TABLES: &[&str] = &[
+    "_sqlx_migrations",
+    "sepia_write_lock",
+    "sepia_restore_receipt",
+    "keystore_metadata",
+];
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,6 +489,14 @@ pub fn sqlite_config(filename: &str) -> Result<DatabaseConfig, String> {
 /// become absolute URLs under `directory`; absolute paths coming from the
 /// environment are preserved.
 pub fn resolve_url(config: &DatabaseConfig, directory: &Path) -> Result<String, String> {
+    resolve_url_with_mode(config, directory, "rwc")
+}
+
+fn resolve_url_with_mode(
+    config: &DatabaseConfig,
+    directory: &Path,
+    mode: &str,
+) -> Result<String, String> {
     validate_basic_url(&config.url)?;
     let parsed = DatabaseKind::from_url(&config.url)?;
     if parsed != config.kind {
@@ -497,7 +510,7 @@ pub fn resolve_url(config: &DatabaseConfig, directory: &Path) -> Result<String, 
         SqliteLocation::Absolute(path) => path,
         SqliteLocation::Relative(path) => directory.join(path),
     };
-    Ok(sqlite_url(&path, "rwc"))
+    Ok(sqlite_url(&path, mode))
 }
 
 fn sqlite_url(path: &Path, mode: &str) -> String {
@@ -813,6 +826,18 @@ async fn inspect_remote_with_gates(config: &DatabaseConfig) -> Result<Inspection
     }
 }
 
+/// Startup must wait for the restore writer before choosing a key, without
+/// creating a missing database or running migrations under an unverified key.
+pub(crate) async fn restore_connection(
+    config: &DatabaseConfig,
+    directory: &Path,
+) -> Result<AnyConnection, String> {
+    ensure_preflight_sqlite_target(directory, config)?;
+    let url = resolve_url_with_mode(config, directory, "rw")?;
+    install_drivers();
+    bounded_connect(&url).await
+}
+
 async fn bounded_connect(url: &str) -> Result<AnyConnection, String> {
     tokio::time::timeout(CONNECT_TIMEOUT, AnyConnection::connect(url))
         .await
@@ -903,7 +928,7 @@ async fn read_inspection_bounded(
     })
 }
 
-async fn fetch_tables(
+pub(crate) async fn fetch_tables(
     connection: &mut AnyConnection,
     kind: DatabaseKind,
 ) -> Result<Vec<String>, String> {

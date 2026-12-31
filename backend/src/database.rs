@@ -41,6 +41,8 @@ pub struct DatabasePool {
     maintenance: crate::maintenance::Maintenance,
 }
 
+const WRITE_LOCK: &str = "SELECT id FROM sepia_write_lock WHERE id = 1 FOR UPDATE";
+
 impl fmt::Debug for DatabasePool {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -120,9 +122,7 @@ impl DatabasePool {
     pub async fn begin(&self) -> Result<DatabaseTransaction<'_>, sqlx::Error> {
         let mut transaction = self.pool.begin().await?;
         if self.kind != DatabaseKind::Sqlite {
-            sqlx::query("SELECT id FROM sepia_write_lock WHERE id = 1 FOR UPDATE")
-                .fetch_one(&mut *transaction)
-                .await?;
+            sqlx::query(WRITE_LOCK).fetch_one(&mut *transaction).await?;
         }
         Ok(DatabaseTransaction {
             transaction,
@@ -166,7 +166,32 @@ impl fmt::Debug for DatabaseTransaction<'_> {
     }
 }
 
-impl DatabaseTransaction<'_> {
+impl<'c> DatabaseTransaction<'c> {
+    /// Wait out an earlier writer before deciding whether it committed. The
+    /// receipt read must take a fresh snapshot *after* the lock wait.
+    pub(crate) async fn begin_settlement(
+        connection: &'c mut sqlx::AnyConnection,
+        kind: DatabaseKind,
+    ) -> Result<Self, sqlx::Error> {
+        use sqlx::Connection;
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        let transaction = if kind == DatabaseKind::Sqlite {
+            connection.begin_with("BEGIN IMMEDIATE").await?
+        } else {
+            // MySQL sets the next transaction's isolation before BEGIN.
+            if kind == DatabaseKind::MySql {
+                sqlx::query(ISOLATION).execute(&mut *connection).await?;
+            }
+            let mut tx = connection.begin().await?;
+            if kind == DatabaseKind::Postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+            }
+            sqlx::query(WRITE_LOCK).fetch_one(&mut *tx).await?;
+            tx
+        };
+        Ok(Self { transaction, kind })
+    }
+
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         self.transaction.commit().await
     }

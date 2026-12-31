@@ -2159,6 +2159,8 @@ export const translations = {
   backupRestoreStarting: ['The backup is restored. The gateway is restarting…', '备份已恢复，网关正在重启…', 'バックアップを復元しました。ゲートウェイを再起動しています…'],
   backupRestoreWaiting: ['You will be taken to the sign-in page once the gateway is back. Sign in with the administrator account from the backup.', '网关启动完成后会跳转到登录页，请使用备份中的管理员账号登录。', 'ゲートウェイの起動後、サインインページに移動します。バックアップの管理者アカウントでサインインしてください。'],
   backupRestoreFailed: ['Restore failed: {message}', '恢复失败：{message}', '復元に失敗しました：{message}'],
+  backupRestorePending: ['Restore needs attention', '恢复需要处理', '復元には対応が必要です'],
+  backupRestoreRecheck: ['Check status again', '重新查询状态', '状態を再確認'],
   backupRestoreFailedPhase: ['Restore failed', '恢复失败', '復元に失敗'],
   backupRestoreComplete: ['Restored', '已恢复', '復元済み'],
   backupRestoreTimeout: ['The gateway did not come back in time. Refresh the page to check its state.', '网关未在限定时间内启动完成，请刷新页面查看状态。', 'ゲートウェイが時間内に再起動しませんでした。ページを更新して状態を確認してください。'],

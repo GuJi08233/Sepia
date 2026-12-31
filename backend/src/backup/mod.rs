@@ -1,5 +1,6 @@
 //! Encrypted, authenticated gateway backup archives and SQLite snapshot helpers.
 mod remote;
+pub(crate) mod restore_settings;
 pub(crate) mod snapshot;
 #[cfg(test)]
 mod snapshot_tests;
@@ -166,6 +167,8 @@ pub struct BackupJobs(Arc<Mutex<JobRegistry>>);
 
 #[derive(Default)]
 struct JobRegistry {
+    // Last restore outcome if the progress file could not be replaced.
+    unsaved_restore: Option<crate::restore::RestoreState>,
     uploads: Vec<BackupJob>,
     checks: Vec<Arc<CheckJob>>,
     /// The manual backups this process ran, oldest first: the one running,
@@ -291,6 +294,14 @@ struct CheckState {
 const CANCELLED: &str = "backup check cancelled";
 
 impl BackupJobs {
+    pub(crate) fn remember_restore(&self, record: Option<crate::restore::RestoreState>) {
+        self.0.lock().unwrap().unsaved_restore = record;
+    }
+
+    pub(crate) fn unsaved_restore(&self) -> Option<crate::restore::RestoreState> {
+        self.0.lock().unwrap().unsaved_restore.clone()
+    }
+
     /// Marks `destination` as the one being uploaded for `record` and returns
     /// the counter its attempt fills; any destination tracked before is
     /// dropped, so only the current copy's bytes are reported.
@@ -1324,6 +1335,16 @@ fn parse_settings(plain: &[u8]) -> Result<ArchiveSettings, String> {
     })
 }
 
+// Private writes flush the temporary file before replacing its destination.
+// Also persist the directory entry before depending on it after a restart.
+pub(crate) fn sync_directory(_directory: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    File::open(_directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| "restore directory could not be flushed")?;
+    Ok(())
+}
+
 /// Puts the backup's own backup settings in place after its data was restored.
 /// An archive without a setting leaves the gateway's current one untouched.
 pub fn apply_restore_settings(directory: &Path, settings: &ArchiveSettings) -> Result<(), String> {
@@ -1884,6 +1905,34 @@ fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards
     })
 }
 
+// An idle poll only needs to participate in the maintenance drain. Another
+// run may have claimed today's attempt before we got the operation lock.
+fn scheduled_backup_guards(
+    maintenance: &crate::maintenance::Maintenance,
+    mut due: impl FnMut() -> bool,
+) -> Option<BackupGuards> {
+    let activity = maintenance.try_activity()?;
+    if !due() {
+        return None;
+    }
+    let operation = maintenance.try_operation().ok()?;
+    due().then_some(BackupGuards {
+        activity,
+        operation,
+    })
+}
+
+pub async fn scheduler_tick(state: &crate::server::AppState) -> Result<(), String> {
+    if let Some(guards) = scheduled_backup_guards(state.maintenance(), || {
+        scheduler_tick_due(&state.data_directory, chrono::Local::now().naive_local())
+    }) {
+        run_scheduled_backup(state, guards).await?;
+    }
+    Ok(())
+}
+
+/// The scheduled run: records one attempt per day before it starts and the
+/// success date after it completes, so a failure is retried only tomorrow.
 /// Only admitted runs consume the day's attempt. A busy tick can retry,
 /// while a failure after admission is retried only tomorrow.
 /// It waits for the whole job, the remote copies included: the success date
@@ -1891,7 +1940,16 @@ fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards
 pub async fn create_scheduled_backup(
     state: &crate::server::AppState,
 ) -> Result<BackupRecord, String> {
-    let guards = acquire_backup_guards(state)?;
+    run_scheduled_backup(state, acquire_backup_guards(state)?).await
+}
+
+async fn run_scheduled_backup(
+    state: &crate::server::AppState,
+    guards: BackupGuards,
+) -> Result<BackupRecord, String> {
+    // run_backup transfers its guards to the uploads. The final status write
+    // belongs to this caller and must also finish before a restore can start.
+    let _status_activity = state.maintenance().track();
     let mut status = schedule_status(&state.data_directory);
     status.last_attempt_date = chrono::Local::now().format("%Y-%m-%d").to_string();
     status.attempts = status.attempts.saturating_add(1);
@@ -2579,6 +2637,65 @@ pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_only_locks_a_due_tick_and_rechecks_it() {
+        let maintenance = crate::maintenance::Maintenance::default();
+        let idle = scheduled_backup_guards(&maintenance, || {
+            let _restore = maintenance.try_operation().unwrap();
+            false
+        });
+        assert!(idle.is_none());
+
+        let mut checks = 0;
+        let skipped = scheduled_backup_guards(&maintenance, || {
+            checks += 1;
+            if checks == 1 {
+                return true;
+            }
+            assert!(maintenance.try_operation().is_err());
+            false
+        });
+        assert_eq!(checks, 2);
+        assert!(skipped.is_none());
+        assert!(maintenance.try_operation().is_ok());
+    }
+
+    #[tokio::test]
+    async fn busy_scheduler_ticks_leave_the_daily_attempt_available() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let store = crate::Store::connect(&dir.join("sepia.db")).await.unwrap();
+        let mut state = crate::server::AppState::for_testing(store).await;
+        state.data_directory = dir.to_owned();
+        save_config(
+            dir,
+            &BackupConfig {
+                enabled: true,
+                daily_time: "00:00".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // A partial recovery file would cause a real attempt to fail.
+        fs::write(recovery_path(dir), []).unwrap();
+        let operation = state.maintenance().try_operation().unwrap();
+        scheduler_tick(&state).await.unwrap();
+        assert!(create_scheduled_backup(&state).await.is_err());
+        assert!(!schedule_path(dir).exists());
+        drop(operation);
+        let freeze = state
+            .maintenance()
+            .enter(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        scheduler_tick(&state).await.unwrap();
+        assert!(create_scheduled_backup(&state).await.is_err());
+        assert!(!schedule_path(dir).exists());
+        drop(freeze);
+        assert!(scheduler_tick(&state).await.is_err());
+        assert_eq!(schedule_status(dir).attempts, 1);
+    }
 
     async fn scheduled_state(path: &Path) -> crate::server::AppState {
         let store = crate::Store::connect(&path.join("sepia.db")).await.unwrap();

@@ -88,6 +88,7 @@ test('every restore phase has a label and a poll delay', () => {
   assert.equal(restorePhaseKey('draining'), 'backupRestoreDraining')
   assert.equal(restorePhaseKey('importing'), 'backupRestoreImporting')
   assert.equal(restorePhaseKey('starting'), 'backupRestoreStarting')
+  assert.equal(restorePhaseKey('pending'), 'backupRestorePending')
   assert.equal(restorePhaseKey('complete'), 'backupRestoreComplete')
   assert.equal(restorePhaseKey('failed'), 'backupRestoreFailedPhase')
   assert.equal(restorePhaseKey('unknown-phase'), 'backupRestoreWaiting')

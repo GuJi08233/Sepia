@@ -8,6 +8,10 @@
 //! `sepia_write_lock`); only application rows are replaced, and the keystore
 //! marker is rewritten for the backup's master key in the same transaction.
 
+mod receipt;
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
 
 use futures_util::TryStreamExt;
@@ -18,6 +22,7 @@ use sqlx::{
 
 use crate::{
     KeyStore,
+    backup::restore_settings,
     database::DatabaseKind,
     database_admin::TransitionRuntime,
     database_migration::ImportSummary,
@@ -485,14 +490,49 @@ async fn copy_table(
 ///
 /// The whole replacement — deleting the old rows, inserting the backup's,
 /// rewriting the keystore marker for `marker_key` and restarting PostgreSQL
-/// identity sequences — is one transaction on the destination. Any error
-/// rolls it back and leaves the previous data untouched.
+/// identity sequences — is one transaction on the destination. Without a
+/// restore job there is no receipt to resolve a lost commit acknowledgement.
 pub async fn replace_from_snapshot(
     snapshot_path: &Path,
     target: &Store,
     marker_key: &KeyStore,
     on_table: &mut (dyn FnMut(&str, usize, usize) + Send),
 ) -> Result<ImportSummary, String> {
+    replace(
+        snapshot_path,
+        target,
+        marker_key,
+        None,
+        &mut |table, done, total| {
+            on_table(table, done, total);
+            Ok(())
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        ReplaceError::Aborted(message) => message,
+        ReplaceError::Uncertain => "cannot confirm the restore transaction outcome".into(),
+    })
+}
+
+enum ReplaceError {
+    Aborted(String),
+    Uncertain,
+}
+
+impl From<String> for ReplaceError {
+    fn from(message: String) -> Self {
+        Self::Aborted(message)
+    }
+}
+
+async fn replace(
+    snapshot_path: &Path,
+    target: &Store,
+    marker_key: &KeyStore,
+    job: Option<&str>,
+    on_table: &mut (dyn FnMut(&str, usize, usize) -> Result<(), String> + Send),
+) -> Result<ImportSummary, ReplaceError> {
     let kind = target.pool.kind();
     let mut source = open_snapshot(snapshot_path).await?;
     let read = source
@@ -544,7 +584,7 @@ pub async fn replace_from_snapshot(
                 table: (*table).to_string(),
                 rows,
             });
-            on_table(table, index + 1, IMPORT_TABLE_ORDER.len());
+            on_table(table, index + 1, IMPORT_TABLE_ORDER.len())?;
         }
         let (nonce, ciphertext) = marker_key
             .encrypt("sepia-key-check-v1")
@@ -565,25 +605,41 @@ pub async fn replace_from_snapshot(
         if kind == DatabaseKind::Postgres {
             reset_import_sequences(&mut transaction).await?;
         }
+        if let Some(id) = job {
+            receipt::insert(&mut transaction, id).await?;
+        }
         Ok(ImportSummary { tables, total_rows })
     }
     .await;
-    let summary = match result {
+    let _ = read.rollback().await;
+    match result {
         Ok(summary) => {
-            transaction
-                .commit()
-                .await
-                .map_err(|error| format!("cannot commit the restore: {error}"))?;
-            summary
+            if transaction.commit().await.is_ok() {
+                return Ok(summary);
+            }
+            if let Some(id) = job {
+                match receipt::settled(target).await {
+                    Ok(Some((owner, phase))) if owner == id && phase == "committed" => {
+                        return Ok(summary);
+                    }
+                    Ok(None) => {
+                        return Err(ReplaceError::Aborted(
+                            "restore transaction rolled back".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(ReplaceError::Uncertain)
         }
         Err(message) => {
-            let _ = transaction.rollback().await;
-            let _ = read.rollback().await;
-            return Err(message);
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| ReplaceError::Uncertain)?;
+            Err(ReplaceError::Aborted(message))
         }
-    };
-    let _ = read.rollback().await;
-    Ok(summary)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +655,7 @@ fn restore_path(directory: &Path) -> PathBuf {
 pub struct RestoreState {
     pub id: String,
     /// `decrypting`, `checking`, `draining`, `importing`, `starting`,
-    /// `complete` or `failed`.
+    /// `pending`, `complete` or `failed`.
     pub phase: String,
     pub message: String,
     pub backup_id: String,
@@ -607,6 +663,10 @@ pub struct RestoreState {
     pub updated_at: i64,
     pub tables_done: usize,
     pub tables_total: usize,
+    // Set durably before replacement. Older versions wrote starting without
+    // a receipt. Keep this discriminator out of the public status response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_id: Option<String>,
 }
 
 pub fn read_restore_state(directory: &Path) -> Result<Option<RestoreState>, String> {
@@ -624,14 +684,36 @@ fn write_restore_state(directory: &Path, state: &RestoreState) -> Result<(), Str
     db_settings::write_private_file(
         &restore_path(directory),
         &serde_json::to_vec(state).map_err(|_| "restore record encoding failed")?,
-    )
+    )?;
+    crate::backup::sync_directory(directory)
 }
 
 /// Writes the `decrypting` record a restore starts from and returns it: the
 /// console follows the restore through it from the decrypt on.
 pub fn begin_restore(directory: &Path, backup_id: &str) -> Result<RestoreState, String> {
+    begin_restore_with_jobs(directory, backup_id, &Default::default())
+}
+
+pub(crate) fn begin_restore_with_jobs(
+    directory: &Path,
+    backup_id: &str,
+    jobs: &crate::backup::BackupJobs,
+) -> Result<RestoreState, String> {
+    match read_restore_state(directory)? {
+        Some(previous) if matches!(previous.phase.as_str(), "complete" | "failed") => {
+            // The staged path is shared. A same-key restore won't overwrite it,
+            // so clear any residue before replacing the terminal record.
+            crate::backup::clear_staged_master_key(directory)?;
+        }
+        Some(_) => return Err("a previous restore still needs to finish".into()),
+        None if crate::backup::read_staged_master_key(directory)?.is_some() => {
+            return Err(MISMATCH.into());
+        }
+        None => {}
+    }
     let now = chrono::Utc::now().timestamp();
     let state = RestoreState {
+        target_id: None,
         id: hex::encode(rand::random::<[u8; 16]>()),
         phase: "decrypting".into(),
         message: "decrypting the backup archive".into(),
@@ -641,27 +723,294 @@ pub fn begin_restore(directory: &Path, backup_id: &str) -> Result<RestoreState, 
         tables_done: 0,
         tables_total: 0,
     };
-    write_restore_state(directory, &state)?;
+    if let Err(error) = write_restore_state(directory, &state) {
+        fail_initial_write(directory, state, jobs);
+        return Err(error);
+    }
     Ok(state)
 }
-fn set_phase(directory: &Path, state: &mut RestoreState, phase: &str, message: &str) {
-    state.phase = phase.into();
-    state.message = message.into();
-    state.updated_at = chrono::Utc::now().timestamp();
-    let _ = write_restore_state(directory, state);
+
+// A permission or directory sync error can follow a successful rename. No
+// worker will run for this id. Never replace an older job on a pre-rename error.
+fn fail_initial_write(
+    directory: &Path,
+    mut record: RestoreState,
+    jobs: &crate::backup::BackupJobs,
+) {
+    let visible = match read_restore_state(directory) {
+        Ok(Some(saved)) if saved.id == record.id && saved.phase == "decrypting" => true,
+        Ok(_) => return,
+        Err(_) => false,
+    };
+    record.phase = "failed".into();
+    record.message = PROGRESS_ERROR.into();
+    record.updated_at = chrono::Utc::now().timestamp();
+    if !visible || write_restore_state(directory, &record).is_err() {
+        // check_previous retries only after confirming ownership on disk.
+        jobs.remember_restore(Some(record));
+    }
 }
 
-/// Marks the restore that restarted this gateway as finished.
-pub fn finish_restore(directory: &Path) -> Result<(), String> {
-    if let Some(mut state) = read_restore_state(directory)?
-        && state.phase == "starting"
+const PROGRESS_ERROR: &str = "restore stopped because progress could not be saved";
+const RESTART: &str =
+    "the database was restored. Restart the gateway to finish. Do not import the backup again.";
+const SETTINGS_PENDING: &str = "The database was restored. Backup settings are still pending. Check the data directory and restart the gateway. Do not import the backup again.";
+const UNKNOWN: &str = "the restore commit could not be confirmed. Restart with the same database to check it. Do not import the backup again.";
+const MISMATCH: &str = "the restore record does not match the active database receipt";
+const COMPLETE: &str = "the backup is now serving";
+
+fn set_phase(
+    directory: &Path,
+    state: &mut RestoreState,
+    phase: &str,
+    message: &str,
+) -> Result<(), String> {
+    let mut next = state.clone();
+    next.phase = phase.into();
+    next.message = message.into();
+    next.updated_at = chrono::Utc::now().timestamp();
+    write_restore_state(directory, &next).map_err(|_| PROGRESS_ERROR)?;
+    *state = next;
+    Ok(())
+}
+
+// A terminal report must remain observable even on a full or read-only disk.
+fn report(state: &AppState, mut record: RestoreState, phase: &str, message: &str) -> RestoreState {
+    if set_phase(&state.data_directory, &mut record, phase, message).is_err() {
+        eprintln!("restore progress could not be persisted");
+        record.phase = phase.into();
+        record.message = message.into();
+        record.updated_at = chrono::Utc::now().timestamp();
+        state.backup_jobs.remember_restore(Some(record.clone()));
+    } else {
+        state.backup_jobs.remember_restore(None);
+    }
+    record
+}
+
+pub(crate) async fn check_previous(state: &AppState) -> Result<(), String> {
+    if receipt::read(&state.store).await?.is_some() {
+        return Err("a previous restore still needs to finish".into());
+    }
+    if let Some(previous) = state.backup_jobs.unsaved_restore()
+        && previous.phase == "failed"
+        && read_restore_state(&state.data_directory)?.is_some_and(|saved| saved.id == previous.id)
     {
-        set_phase(
-            directory,
-            &mut state,
-            "complete",
-            "the backup is now serving",
-        );
+        write_restore_state(&state.data_directory, &previous)?;
+        state.backup_jobs.remember_restore(None);
+    }
+    Ok(())
+}
+
+pub async fn restore_status(state: &AppState, id: &str) -> Option<RestoreState> {
+    let mut record = state
+        .backup_jobs
+        .unsaved_restore()
+        .filter(|r| r.id == id)
+        .or_else(|| {
+            read_restore_state(&state.data_directory)
+                .ok()
+                .flatten()
+                .filter(|r| r.id == id)
+        })?;
+    if record.target_id.is_some()
+        && matches!(record.phase.as_str(), "importing" | "pending" | "starting")
+        && receipt::target(&state.store).ok() == record.target_id
+        && let Ok(Some((owner, phase))) = receipt::read(&state.store).await
+        && owner == id
+        && phase == "ready"
+    {
+        record.phase = "complete".into();
+        record.message = COMPLETE.into();
+    }
+    record.target_id = None;
+    Some(record)
+}
+
+/// A restore still in progress must resume against the original target
+/// even if the key was already installed.
+pub fn check_startup_target(
+    directory: &Path,
+    config: &db_settings::DatabaseConfig,
+) -> Result<(), String> {
+    if let Some(record) = read_restore_state(directory)?
+        && !matches!(record.phase.as_str(), "complete" | "failed")
+        && let Some(target) = record.target_id
+        && db_settings::target_id(config, directory)? != target
+    {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
+fn check_receipt(
+    record: &RestoreState,
+    target: &str,
+    owner: &str,
+    phase: &str,
+) -> Result<(), String> {
+    if !matches!(phase, "committed" | "applied" | "ready")
+        || owner != record.id
+        || record.target_id.as_deref() != Some(target)
+        || !matches!(
+            record.phase.as_str(),
+            "importing" | "pending" | "starting" | "complete"
+        )
+        || (record.phase == "complete" && phase != "ready")
+    {
+        return Err(MISMATCH.into());
+    }
+    Ok(())
+}
+
+/// Called under the instance lock, before migrations. The importer used a
+/// different connection, so its commit may still be in flight. Only inspect
+/// the marker after settling that writer, and keep the staged key on doubt.
+pub async fn startup_keystore(
+    directory: &Path,
+    config: &db_settings::DatabaseConfig,
+    source: &crate::crypto::KeySource,
+    current: KeyStore,
+) -> Result<KeyStore, String> {
+    let Some(staged) = crate::backup::read_staged_master_key(directory)? else {
+        check_startup_target(directory, config)?;
+        db_settings::verify_existing_keystore(config, directory, &current).await?;
+        return Ok(current);
+    };
+    let record = read_restore_state(directory)?.ok_or(MISMATCH)?;
+    let target = db_settings::target_id(config, directory)?;
+    if record.target_id.as_ref().is_some_and(|id| id != &target) {
+        return Err(MISMATCH.into());
+    }
+    let legacy = record.target_id.is_none();
+    let mut connection = db_settings::restore_connection(config, directory).await?;
+    let receipt = receipt::settled_on(&mut connection, config.kind, legacy).await?;
+    connection.close().await.map_err(|_| UNKNOWN)?;
+    let candidate = KeyStore::from_backup_master(staged);
+    let use_staged = match receipt {
+        Some((owner, phase)) => {
+            check_receipt(&record, &target, &owner, &phase)?;
+            true
+        }
+        // Older restores had no receipt. A positive marker is still required.
+        None if legacy => db_settings::verify_existing_keystore(config, directory, &candidate)
+            .await
+            .is_ok_and(|present| present),
+        None if matches!(record.phase.as_str(), "importing" | "failed" | "complete") => false,
+        None => return Err(MISMATCH.into()),
+    };
+    let keys = if use_staged { candidate } else { current };
+    if !db_settings::verify_existing_keystore(config, directory, &keys).await? {
+        return Err(MISMATCH.into());
+    }
+    if use_staged {
+        KeyStore::install(source, staged)?;
+    }
+    let _ = crate::backup::clear_staged_master_key(directory);
+    Ok(keys)
+}
+
+// Only the importer after commit or startup with a matching committed
+// receipt may install the group. An ambiguous UPDATE is safe to retry at
+// startup: applied skips the writes, committed repeats the whole group.
+async fn apply_settings(directory: &Path, store: &Store, id: &str) -> Result<(), String> {
+    restore_settings::apply(directory, id).map_err(|_| SETTINGS_PENDING)?;
+    receipt::advance(store, id, "committed", "applied")
+        .await
+        .map_err(|_| SETTINGS_PENDING.into())
+}
+
+/// Carried through initialization. Only a fully initialized gateway may
+/// advance the receipt to ready and publish completion.
+pub struct PendingRestore {
+    record: RestoreState,
+    ready: bool,
+}
+
+pub async fn resume_restore(
+    directory: &Path,
+    store: &Store,
+) -> Result<Option<PendingRestore>, String> {
+    let record = read_restore_state(directory)?;
+    let receipt = if record
+        .as_ref()
+        .is_some_and(|r| matches!(r.phase.as_str(), "importing" | "pending"))
+    {
+        receipt::settled(store).await?
+    } else {
+        receipt::read(store).await?
+    };
+    let Some(mut record) = record else {
+        return if receipt.is_none() {
+            Ok(None)
+        } else {
+            Err(MISMATCH.into())
+        };
+    };
+    if let Some((owner, phase)) = receipt {
+        check_receipt(&record, &receipt::target(store)?, &owner, &phase)?;
+        if phase == "committed" {
+            apply_settings(directory, store, &record.id).await?;
+        }
+        return Ok(Some(PendingRestore {
+            record,
+            ready: phase == "ready",
+        }));
+    }
+    match record.phase.as_str() {
+        "failed" | "complete" => Ok(None),
+        "starting" if record.target_id.is_none() => Ok(Some(PendingRestore {
+            record,
+            ready: false,
+        })),
+        "decrypting" | "checking" | "draining" | "importing" => {
+            if let Some(target) = &record.target_id
+                && *target != receipt::target(store)?
+            {
+                return Err(MISMATCH.into());
+            }
+            if record.target_id.is_some() {
+                restore_settings::discard_uncommitted(directory, &record.id)?;
+            }
+            set_phase(
+                directory,
+                &mut record,
+                "failed",
+                "restore interrupted before a confirmed commit",
+            )?;
+            Ok(None)
+        }
+        _ => Err(MISMATCH.into()),
+    }
+}
+
+pub async fn finish_restore(
+    state: &AppState,
+    pending: Option<PendingRestore>,
+) -> Result<(), String> {
+    let Some(PendingRestore { mut record, ready }) = pending else {
+        return Ok(());
+    };
+    let has_receipt = record.target_id.is_some();
+    if has_receipt && !ready {
+        receipt::advance(&state.store, &record.id, "applied", "ready").await?;
+    }
+    if record.phase != "complete" {
+        record = report(state, record, "complete", COMPLETE);
+        if state
+            .backup_jobs
+            .unsaved_restore()
+            .is_some_and(|r| r.id == record.id)
+        {
+            return Ok(());
+        }
+    }
+    if has_receipt {
+        if restore_settings::cleanup(&state.data_directory, &record.id).is_err() {
+            eprintln!("restore is complete but settings cleanup must be retried at startup");
+        } else if receipt::clear(&state.store, &record.id).await.is_err() {
+            eprintln!("restore is complete but receipt cleanup must be retried at startup");
+        }
     }
     Ok(())
 }
@@ -680,9 +1029,8 @@ impl Drop for RemoveOnDrop {
 /// archive is decrypted, checked that this gateway can adopt it, then run
 /// against a frozen gateway ([`run_restore`]). The caller has written the
 /// record and holds the operation, which ends up with the restore or is
-/// dropped with its failure. Every failure, the decrypt's and the checks'
-/// included, ends in the record as `failed`, so the console following the
-/// record sees the reason; no decrypted snapshot is left behind either way.
+/// dropped with its failure. Only a pre-commit failure is reported as failed.
+/// The decrypted snapshot is removed on every exit.
 pub async fn restore_archive<R: TransitionRuntime>(
     state: AppState,
     runtime: R,
@@ -699,27 +1047,27 @@ pub async fn restore_archive<R: TransitionRuntime>(
             .await
         {
             Ok(metadata) => metadata,
-            Err(message) => {
-                set_phase(&directory, &mut record, "failed", &message);
-                return record;
-            }
+            Err(message) => return report(&state, record, "failed", &message),
         };
-    set_phase(
+    if let Err(message) = set_phase(
         &directory,
         &mut record,
         "checking",
         "checking that this gateway can restore the backup",
-    );
-    if let Some(message) = restore_blockers(&state, &snapshot_path, metadata.master_key()).await {
-        set_phase(&directory, &mut record, "failed", &message);
-        return record;
+    ) {
+        return report(&state, record, "failed", &message);
     }
-    set_phase(
+    if let Some(message) = restore_blockers(&state, &snapshot_path, metadata.master_key()).await {
+        return report(&state, record, "failed", &message);
+    }
+    if let Err(message) = set_phase(
         &directory,
         &mut record,
         "draining",
         "waiting for in-flight requests to finish",
-    );
+    ) {
+        return report(&state, record, "failed", &message);
+    }
     run_restore(
         state,
         runtime,
@@ -755,15 +1103,30 @@ pub async fn run_restore<R: TransitionRuntime>(
     {
         Ok(freeze) => freeze,
         Err(_) => {
-            set_phase(
-                &directory,
-                &mut record,
+            return report(
+                &state,
+                record,
                 "failed",
                 "restore cancelled: in-flight requests did not finish in time",
             );
-            return record;
         }
     };
+    let target = match receipt::target(&state.store) {
+        Ok(target) => target,
+        Err(_) => {
+            return report(
+                &state,
+                record,
+                "failed",
+                "cannot identify the restore target",
+            );
+        }
+    };
+    const IMPORTING: &str = "copying the backup into the database";
+    record.target_id = Some(target);
+    if let Err(message) = set_phase(&directory, &mut record, "importing", IMPORTING) {
+        return report(&state, record, "failed", &message);
+    }
     let marker_key = KeyStore::from_backup_master(master_key);
     let key_changes = master_key != state.keys.backup_master_key();
     // Stage the backup's key before the database commit: whichever step is
@@ -772,42 +1135,52 @@ pub async fn run_restore<R: TransitionRuntime>(
     // freeze lifts with its guard and the gateway keeps serving the previous
     // data.
     if key_changes && let Err(message) = crate::backup::stage_master_key(&directory, master_key) {
-        set_phase(&directory, &mut record, "failed", &message);
-        return record;
+        return report(&state, record, "failed", &message);
     }
-    set_phase(
-        &directory,
-        &mut record,
-        "importing",
-        "copying the backup into the database",
-    );
-    let outcome = replace_from_snapshot(
+    let id = record.id.clone();
+    if let Err(message) = restore_settings::prepare(&directory, &id, settings.as_ref()) {
+        if key_changes {
+            let _ = crate::backup::clear_staged_master_key(&directory);
+        }
+        return report(&state, record, "failed", &message);
+    }
+    let outcome = replace(
         &snapshot_path,
         &state.store,
         &marker_key,
+        Some(&id),
         &mut |_, done, total| {
-            if record.tables_done != done {
-                record.tables_done = done;
-                record.tables_total = total;
-                set_phase(
-                    &directory,
-                    &mut record,
-                    "importing",
-                    "copying the backup into the database",
-                );
-            }
+            let mut next = record.clone();
+            next.tables_done = done;
+            next.tables_total = total;
+            set_phase(&directory, &mut next, "importing", IMPORTING)?;
+            record = next;
+            Ok(())
         },
     )
     .await;
     let summary = match outcome {
         Ok(summary) => summary,
-        Err(message) => {
-            // The database is untouched, so the staged key must not be used.
-            let _ = crate::backup::clear_staged_master_key(&directory);
-            set_phase(&directory, &mut record, "failed", &message);
+        Err(ReplaceError::Aborted(message)) => {
+            if restore_settings::cleanup(&directory, &id).is_err() {
+                eprintln!("could not remove uncommitted restore settings");
+            }
+            if key_changes {
+                let _ = crate::backup::clear_staged_master_key(&directory);
+            }
+            return report(&state, record, "failed", &message);
+        }
+        Err(ReplaceError::Uncertain) => {
+            runtime.keep_closed(freeze);
+            // Leave the durable importing record for startup to resolve under
+            // the writer lock, including a rollback whose reply was lost.
+            record.phase = "pending".into();
+            record.message = UNKNOWN.into();
+            state.backup_jobs.remember_restore(Some(record.clone()));
             return record;
         }
     };
+    runtime.keep_closed(freeze);
     let key_note = if key_changes {
         match KeyStore::source(&directory).and_then(|source| KeyStore::install(&source, master_key))
         {
@@ -822,42 +1195,27 @@ pub async fn run_restore<R: TransitionRuntime>(
             }
         }
     } else {
-        let _ = crate::backup::clear_staged_master_key(&directory);
         String::new()
     };
-    // The backup's own backup settings follow its data, so the restored
-    // gateway keeps the same recovery phrase, schedule and remote copy.
-    let settings_note = match settings.as_ref() {
-        Some(settings) => match crate::backup::apply_restore_settings(&directory, settings) {
-            Ok(()) => String::new(),
-            Err(message) => format!(" Backup settings could not be restored: {message}."),
-        },
-        None => String::new(),
-    };
+    if let Err(message) = apply_settings(&directory, &state.store, &id).await {
+        return report(&state, record, "pending", &message);
+    }
     record.tables_done = record.tables_total;
-    set_phase(
-        &directory,
-        &mut record,
+    record = report(
+        &state,
+        record,
         "starting",
         &format!(
-            "restored {} rows across {} tables; restarting the gateway{key_note}{settings_note}",
+            "restored {} rows across {} tables; restarting the gateway{key_note}",
             summary.total_rows,
             summary.tables.len()
         ),
     );
-    runtime.keep_closed(freeze);
     // The restart replaces or exits the process without unwinding this task,
     // so the decrypted snapshot is removed here rather than on drop.
     let _ = std::fs::remove_file(&snapshot_path);
-    if let Err(message) = runtime.restart(&state).await {
-        set_phase(
-            &directory,
-            &mut record,
-            "failed",
-            &format!(
-                "the backup is restored but the gateway could not restart ({message}); restart it to finish"
-            ),
-        );
+    if runtime.restart(&state).await.is_err() {
+        return report(&state, record, "pending", RESTART);
     }
     record
 }

@@ -114,6 +114,7 @@ export const restorePhaseKeys: Record<string, TranslationKey> = {
   draining: 'backupRestoreDraining',
   importing: 'backupRestoreImporting',
   starting: 'backupRestoreStarting',
+  pending: 'backupRestorePending',
   complete: 'backupRestoreComplete',
   failed: 'backupRestoreFailedPhase',
 }

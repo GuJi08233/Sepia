@@ -144,6 +144,16 @@ async fn run_migration_case(url: String) {
         .await
         .expect("a plugin secret");
 
+    let local = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(&source_path))
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sepia_restore_receipt VALUES (1, ?, 'ready')")
+        .bind(hex::encode(rand::random::<[u8; 16]>()))
+        .execute(&local)
+        .await
+        .unwrap();
+    local.close().await;
     let source_reader = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -205,6 +215,11 @@ async fn run_migration_case(url: String) {
         source_counts.values().sum::<i64>() as u64,
         "the summary total must match the source row count"
     );
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sepia_restore_receipt")
+        .fetch_one(&target_reader)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 0);
     let target_counts = counts_any(&target_reader).await;
     for (table, source_count) in &source_counts {
         assert_eq!(

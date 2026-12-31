@@ -388,6 +388,7 @@ async fn validate_schema(
         if table.starts_with("sqlite_")
             || table == "_sqlx_migrations"
             || table == "sepia_write_lock"
+            || table == "sepia_restore_receipt"
             || DERIVED_TABLES.contains(&table.as_str())
         {
             continue;
