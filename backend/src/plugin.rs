@@ -1997,7 +1997,16 @@ impl PluginRuntime {
     ) -> Result<Value, String> {
         let module = Module::new(&self.engine, wasm).map_err(|e| e.to_string())?;
         self.invoke_using_module(
-            store, keys, http, record, module, event, payload, admin, None, None,
+            store,
+            keys,
+            http,
+            record,
+            Some(module),
+            event,
+            payload,
+            admin,
+            HttpTrace::default(),
+            None,
         )
         .await
     }
@@ -2014,22 +2023,21 @@ impl PluginRuntime {
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     ) -> Result<Value, String> {
-        let module = self
-            .modules
-            .get(&record.id)
-            .ok_or_else(|| format!("plugin {} not loaded", record.id))?
-            .clone();
         self.invoke_using_module(
             store,
             keys,
             http,
             record,
-            module,
+            None,
             event,
             payload,
             admin,
-            connect_fault,
-            proxy_health,
+            HttpTrace {
+                connect_fault,
+                proxy_health,
+                ..Default::default()
+            },
+            None,
         )
         .await
     }
@@ -2041,13 +2049,21 @@ impl PluginRuntime {
         keys: &KeyStore,
         http: &reqwest::Client,
         record: &PluginRecord,
-        module: Module,
+        module: Option<Module>,
         event: &str,
         payload: Value,
         admin: Option<AdminContext>,
-        connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+        trace: HttpTrace,
+        guard: Option<&mut crate::lifecycle::RequestGuard>,
     ) -> Result<Value, String> {
+        let module = match module {
+            Some(module) => module,
+            None => self
+                .modules
+                .get(&record.id)
+                .ok_or_else(|| format!("plugin {} not loaded", record.id))?
+                .clone(),
+        };
         let timeout_ms = record.manifest.timeout_ms;
         let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
         let manifest = record.manifest.clone();
@@ -2078,11 +2094,15 @@ impl PluginRuntime {
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
-            connect_fault,
-            proxy_health,
+            trace,
         };
         let engine = self.engine.clone();
         deadline.check()?;
+        // After spawning, the guest can still issue a host POST even if the
+        // relay is dropped. Lookup, lock acquisition and validation cannot.
+        if let Some(guard) = guard {
+            guard.mark_dispatched();
+        }
         let mut worker = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             deadline.check()?;
             let mut wasm_store = WasmStore::new(&engine, host);
@@ -2214,12 +2234,18 @@ struct HostState {
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
     admin: Option<AdminContext>,
-    /// Set by `host_http` when the real send fails at connection level; shared
-    /// with the caller so the typed attribution survives spawn_blocking.
-    connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// Per-send proxy-health verdicts appended by `host_http` (see invoke_tracked).
-    proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
+    trace: HttpTrace,
 }
+
+// Only the host can attest to real HTTP sends. Preserve the first successful
+// POST across body errors, guest traps and synthetic guest status codes.
+#[derive(Default)]
+struct HttpTrace {
+    connect_fault: Option<Arc<std::sync::atomic::AtomicBool>>,
+    proxy_health: Option<Arc<std::sync::Mutex<Vec<bool>>>>,
+    accepted_post: Option<Arc<std::sync::OnceLock<reqwest::StatusCode>>>,
+}
+
 impl HostState {
     fn read_guest_string(
         caller: &mut Caller<'_, Self>,
@@ -2308,8 +2334,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let plugin_id = state.plugin_id.clone();
     let manifest = state.manifest.clone();
     let handle = state.runtime.clone();
-    let connect_fault = state.connect_fault.clone();
-    let proxy_health = state.proxy_health.clone();
+    let trace = &state.trace;
     let session = state.session.clone();
     let session_write = state.session_write;
     let admin = state.admin.clone();
@@ -2330,16 +2355,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
             host_admin(admin, &manifest, payload).await
         } else {
             dispatch_capability(
-                &store,
-                &keys,
-                &http,
-                &plugin_id,
-                &manifest,
-                &logs,
-                capability,
-                payload,
-                connect_fault.as_deref(),
-                proxy_health.as_deref(),
+                &store, &keys, &http, &plugin_id, &manifest, &logs, capability, payload, trace,
             )
             .await
         }
@@ -2367,9 +2383,7 @@ fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
     HostState::write_guest_bytes(caller, &bytes).unwrap_or(0)
 }
 
-// The capability dispatcher carries the full host context (store/keys/http/
-// manifest) plus the optional connect-fault side channel; grouping them into a
-// struct would churn every arm for no behavioral gain.
+// The capability dispatcher carries the host context and the HTTP trace.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_capability(
     store: &Store,
@@ -2380,8 +2394,7 @@ async fn dispatch_capability(
     logs: &mpsc::Sender<String>,
     capability: &str,
     payload: Value,
-    connect_fault: Option<&std::sync::atomic::AtomicBool>,
-    proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
+    trace: &HttpTrace,
 ) -> Result<Value, String> {
     let required = match capability {
         "kv.get" | "kv.set" | "kv.delete" | "kv.keys" => "kv",
@@ -2452,7 +2465,7 @@ async fn dispatch_capability(
             }
             Ok(json!({}))
         }
-        "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
+        "http.request" => host_http(http, manifest, payload, trace).await,
         _ => Err(format!("unknown capability {capability}")),
     }
 }
@@ -2460,8 +2473,7 @@ async fn host_http(
     http: &reqwest::Client,
     manifest: &Manifest,
     payload: Value,
-    connect_fault: Option<&std::sync::atomic::AtomicBool>,
-    proxy_health: Option<&std::sync::Mutex<Vec<bool>>>,
+    trace: &HttpTrace,
 ) -> Result<Value, String> {
     let url = payload
         .get("url")
@@ -2474,6 +2486,7 @@ async fn host_http(
         .unwrap_or("GET")
         .to_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let is_post = method == reqwest::Method::POST;
     let headers = http_headers::validated_http_headers(payload.get("headers"))?;
     let mut builder = http.request(method, url).headers(headers);
     if let Some(body) = payload.get("body") {
@@ -2494,10 +2507,10 @@ async fn host_http(
             // Keep the typed connection-level attribution for the caller's
             // proxy health: the guest only sees the string below.
             if e.is_connect() {
-                if let Some(flag) = connect_fault {
+                if let Some(flag) = &trace.connect_fault {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                if let Some(verdicts) = proxy_health {
+                if let Some(verdicts) = &trace.proxy_health {
                     verdicts.lock().unwrap().push(false);
                 }
             }
@@ -2505,7 +2518,13 @@ async fn host_http(
             // forwarded: neutral — no verdict, never charge a healthy entry.
             format!("http request failed: {e}")
         })?;
-    if let Some(verdicts) = proxy_health {
+    if is_post
+        && response.status().is_success()
+        && let Some(accepted) = &trace.accepted_post
+    {
+        let _ = accepted.set(response.status());
+    }
+    if let Some(verdicts) = &trace.proxy_health {
         // Headers arrived: the entry served this send. A 407 is the proxy's
         // own refusal and charges it; any other reached response clears.
         verdicts
@@ -3219,11 +3238,34 @@ pub async fn provider_fetch(
     final_body: Option<Value>,
     selection: &crate::proxy::Selection,
 ) -> Result<reqwest::Response, crate::relay::RelayError> {
+    provider_fetch_with_guard(
+        state, provider, secret, request, model, protocol, rewrite, headers, final_body, selection,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn provider_fetch_with_guard(
+    state: &crate::server::AppState,
+    provider: &crate::Provider,
+    secret: &str,
+    request: &crate::protocol::ChatRequest,
+    model: &str,
+    protocol: crate::protocol::Protocol,
+    rewrite: &crate::rewrite::RewriteConfig,
+    headers: &[(String, String)],
+    final_body: Option<Value>,
+    selection: &crate::proxy::Selection,
+    guard: Option<&mut crate::lifecycle::RequestGuard>,
+) -> Result<reqwest::Response, crate::relay::RelayError> {
     // The guest surfaces host HTTP failures as strings; this flag carries the
     // typed connection-level attribution back so the caller can charge the
     // proxy entry (and skip the upstream key cooldown) exactly as for HTTP legs.
     let connect_fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_post = Arc::new(std::sync::OnceLock::new());
     let plugin_error = |message: String| crate::relay::RelayError {
+        accepted_post: accepted_post.get().copied(),
         message,
         proxy_fault: connect_fault.load(std::sync::atomic::Ordering::SeqCst),
         session_unavailable: false,
@@ -3252,20 +3294,29 @@ pub async fn provider_fetch(
         // The guest selects a connection using bounded metadata. Never copy
         // prompts, images or response chunks through the guest's JSON ABI.
         let output = runtime
-            .invoke_tracked(
+            .invoke_using_module(
                 &state.store,
                 &state.keys,
                 &selection.client,
                 &record,
+                None,
                 "provider.fetch",
                 json!({"provider":provider_descriptor(provider), "secret":secret,
             "model":model, "protocol":protocol_label(protocol), "stream":request.stream}),
                 None,
-                None,
-                None,
+                HttpTrace {
+                    accepted_post: Some(accepted_post.clone()),
+                    ..Default::default()
+                },
+                guard,
             )
             .await
             .map_err(plugin_error)?;
+        if accepted_post.get().is_some() {
+            return Err(plugin_error(
+                "plugin submitted before session dispatch".into(),
+            ));
+        }
         let hub = runtime
             .sessions
             .get(&plugin_id)
@@ -3303,11 +3354,12 @@ pub async fn provider_fetch(
     let verdicts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let started = std::time::Instant::now();
     let result = runtime
-        .invoke_tracked(
+        .invoke_using_module(
             &state.store,
             &state.keys,
             &selection.client,
             &record,
+            None,
             "provider.fetch",
             provider_fetch_payload(
                 ProviderFetchTarget {
@@ -3323,8 +3375,12 @@ pub async fn provider_fetch(
             )
             .map_err(plugin_error)?,
             None,
-            Some(connect_fault.clone()),
-            Some(verdicts.clone()),
+            HttpTrace {
+                connect_fault: Some(connect_fault.clone()),
+                proxy_health: Some(verdicts.clone()),
+                accepted_post: Some(accepted_post.clone()),
+            },
+            guard,
         )
         .await;
     if selection.entry_id.is_some() {
@@ -3344,6 +3400,9 @@ pub async fn provider_fetch(
     }
     let output = result.map_err(|error| plugin_error(format!("plugin {}: {error}", record.id)))?;
     let status = output.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+    if accepted_post.get().is_some() && !(200..300).contains(&status) {
+        return Err(plugin_error("plugin rejected an accepted POST".into()));
+    }
     let body = match output.get("body") {
         Some(Value::String(text)) => text.clone(),
         Some(value) => value.to_string(),
@@ -3576,11 +3635,11 @@ mod tests {
                         &KeyStore::testing(),
                         &reqwest::Client::new(),
                         &record,
-                        guest,
+                        Some(guest),
                         "http.rpc",
                         Value::Null,
                         None,
-                        None,
+                        HttpTrace::default(),
                         None,
                     )
                     .await;
@@ -3636,9 +3695,10 @@ mod tests {
             }));
             let health = Arc::new(std::sync::Mutex::new(Vec::new()));
             let invoke = |module| runtime.invoke_using_module(
-                &store, &keys, &http, &record, module, "http.rpc", Value::Null,
+                &store, &keys, &http, &record, Some(module), "http.rpc", Value::Null,
                 Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
-                None, Some(health.clone()),
+                HttpTrace { proxy_health: Some(health.clone()), ..Default::default() },
+                None,
             );
             let (entered, started) = tokio::sync::oneshot::channel();
             let (release, held) = tokio::sync::oneshot::channel::<()>();
@@ -3689,11 +3749,11 @@ mod tests {
                 &keys,
                 &http,
                 &record,
-                module,
+                Some(module),
                 "http.rpc",
                 Value::Null,
                 None,
-                None,
+                HttpTrace::default(),
                 None,
             )
         };
@@ -3914,8 +3974,7 @@ mod tests {
                         &http,
                         &manifest,
                         json!({"url":format!("{base}/large")}),
-                        None,
-                        None,
+                        &HttpTrace::default(),
                     )
                     .await
                 }

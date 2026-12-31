@@ -1130,12 +1130,18 @@ async fn exhausted_stream_admission_fails_the_persisted_response_before_returnin
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 503);
+    assert_eq!(response.status(), 422);
+    let detail: Value = response.json().await.unwrap();
+    assert_eq!(detail["error"]["stage"], "stream_admission");
     let requests = store.requests().await.unwrap();
     let id = &requests[0].id;
     assert_eq!(requests[0].status, "failed");
     let attempts = store.attempts(id).await.unwrap();
-    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        detail["error"]["status_url"],
+        format!("/v1/responses/resp_{id}")
+    );
+    assert_eq!(attempts.len(), 1);
     assert!(attempts.iter().all(|attempt| {
         attempt
             .error
@@ -1157,7 +1163,8 @@ async fn exhausted_stream_admission_fails_the_persisted_response_before_returnin
         .unwrap();
     assert_eq!(saved["status"], "failed");
     assert_eq!(saved["model"], "chat");
-    assert_eq!(saved["error"]["code"], "server_error");
+    assert_eq!(saved["error"]["code"], "upstream_result_unknown");
+    assert_eq!(saved["error"]["retryable"], false);
 }
 
 #[tokio::test]
@@ -1273,7 +1280,10 @@ async fn failed_conversation_commit_never_publishes_response_success() {
             assert_eq!(events.last().unwrap()["type"], "response.failed");
             Some(events)
         } else {
-            assert_eq!(response.status(), 500);
+            assert_eq!(response.status(), 422);
+            let detail: Value = response.json().await.unwrap();
+            assert_eq!(detail["error"]["stage"], "response_storage");
+            assert_eq!(detail["error"]["retryable"], false);
             None
         };
         let requests = store.requests().await.unwrap();
@@ -1720,4 +1730,68 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
         "previous failure"
     );
     assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_background_submission_points_to_the_original_failure() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new().fallback(post(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Json(json!({})) }
+    }));
+    let (address, store, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let claim = uuid::Uuid::new_v4().to_string();
+    let submit = || {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", &claim)
+            .json(&json!({"model":"chat","input":"Work","background":true}))
+            .send()
+    };
+    let original: Value = submit()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = original["id"].as_str().unwrap();
+    let duplicate = submit().await.unwrap();
+    assert_eq!(duplicate.status(), 422);
+    let duplicate: Value = duplicate.json().await.unwrap();
+    assert_eq!(
+        duplicate["error"]["status_url"],
+        format!("/v1/responses/{id}")
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let value: Value = client
+                .get(format!("http://{address}/v1/responses/{id}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if value["status"] == "failed" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result["error"]["stage"], "decode");
+    assert_eq!(result["error"]["retryable"], false);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(store.requests().await.unwrap().len(), 1);
 }

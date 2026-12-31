@@ -1,3 +1,5 @@
+mod retention;
+
 use crate::Store;
 use chrono::Utc;
 use sqlx::Row;
@@ -217,13 +219,17 @@ impl Store {
     /// including a reservation committed before its guard was constructed.
     pub(crate) async fn recover_orphaned_quota(&self) -> Result<(), String> {
         loop {
-            let ids: Vec<String> =
-                sqlx::query_scalar("SELECT id FROM quota_reservations LIMIT 100")
+            let ids: Vec<(String, Option<String>)> =
+                sqlx::query_as("SELECT id, pending_settlement FROM quota_reservations LIMIT 100")
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|e| e.to_string())?;
-            for id in &ids {
-                self.settle_quota_amount(id, 0, 0).await?;
+            for (id, pending) in &ids {
+                if let Some(saved) = pending {
+                    crate::lifecycle::recover_settlement(self, id, saved).await?;
+                } else {
+                    self.settle_quota_amount(id, 0, 0).await?;
+                }
             }
             if ids.len() < 100 {
                 return Ok(());
@@ -269,7 +275,7 @@ impl Store {
             Some(model),
             input_tokens,
             output_tokens,
-            Utc::now(),
+            Utc::now,
             Uuid::new_v4().to_string(),
         )
         .await
@@ -284,7 +290,7 @@ impl Store {
         input_tokens: i64,
         output_tokens: i64,
     ) -> Result<String, String> {
-        self.reserve_quota_at(key_id, None, input_tokens, output_tokens, Utc::now(), id)
+        self.reserve_quota_at(key_id, None, input_tokens, output_tokens, Utc::now, id)
             .await
     }
 
@@ -294,7 +300,7 @@ impl Store {
         model: Option<&str>,
         input_tokens: i64,
         output_tokens: i64,
-        now: chrono::DateTime<Utc>,
+        clock: impl FnOnce() -> chrono::DateTime<Utc>,
         id: String,
     ) -> Result<String, String> {
         if input_tokens < 0 || output_tokens < 0 {
@@ -308,6 +314,9 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
+        // A midnight sweep may have closed yesterday's buckets while this
+        // admission waited for the writer. Use one instant under the same lock.
+        let now = clock();
         let row = sqlx::query("SELECT token_limit, max_amount_micros, rpm, tpm FROM client_keys WHERE id = ? AND enabled = 1").bind(key_id).fetch_one(&mut tx).await.map_err(|e| e.to_string())?;
         let period = now.format("%Y%m%d%H%M").to_string();
         sqlx::query(
@@ -824,7 +833,7 @@ mod tests {
                 Some("m"),
                 5,
                 5,
-                now,
+                || now,
                 uuid::Uuid::new_v4().to_string(),
             )
             .await

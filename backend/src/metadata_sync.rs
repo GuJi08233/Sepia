@@ -97,6 +97,9 @@ struct Progress {
     /// The configured sources, in the order the console lists them.
     sources: Vec<(Source, SourceProgress)>,
     warnings: Vec<String>,
+    // Kept under the same mutex as the phase so a snapshot cannot observe a
+    // terminal phase without its durable outcome.
+    outcome: Option<Result<serde_json::Value, String>>,
 }
 
 pub struct MetadataSyncJob {
@@ -146,6 +149,7 @@ impl MetadataSyncJob {
                     })
                     .collect(),
                 warnings: Vec::new(),
+                outcome: None,
             }),
             cancel: watch::channel(false).0,
             finished: watch::channel(None).0,
@@ -193,7 +197,7 @@ impl MetadataSyncJob {
 
     pub fn snapshot(&self) -> MetadataSyncSnapshot {
         let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let (result, error) = match self.finished.borrow().as_ref() {
+        let (result, error) = match progress.outcome.as_ref() {
             Some(Ok(result)) => (Some(result.clone()), None),
             Some(Err(message)) => (None, Some(message.clone())),
             None => (None, None),
@@ -249,6 +253,11 @@ impl MetadataSyncJob {
         true
     }
 
+    /// Public spelling retained for the console job's cancellation tests.
+    pub fn try_begin_writing(&self) -> bool {
+        self.try_begin_write()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
@@ -265,6 +274,11 @@ impl MetadataSyncJob {
         // `send_replace` records the flag even when no fetch is waiting on it.
         self.cancel.send_replace(true);
         true
+    }
+
+    /// Public spelling used by the metadata console endpoint.
+    pub fn cancel(&self) -> bool {
+        self.try_cancel()
     }
 
     /// Resolves once the job has been cancelled.
@@ -292,6 +306,7 @@ impl MetadataSyncJob {
         // Publish both fields under the snapshot lock, including on a fetch failure
         // racing the last cancellation request.
         progress.phase = phase;
+        progress.outcome = Some(outcome.clone());
         self.finished.send_replace(Some(outcome));
     }
 }
@@ -320,6 +335,11 @@ impl MetadataSyncJobs {
         }
         *slot = Some(job.clone());
         (job, true)
+    }
+
+    #[cfg(test)]
+    fn start_or_join(&self, sources: Vec<(Source, String)>) -> (Arc<MetadataSyncJob>, bool) {
+        self.claim(MetadataSyncJob::new(sources))
     }
 }
 
@@ -508,10 +528,15 @@ mod tests {
 
     #[test]
     fn a_cancelled_job_keeps_its_reason() {
-        let job = job();
+        let jobs = MetadataSyncJobs::default();
+        let (job, started) = jobs.claim(job());
+        assert!(started);
+        let (joined, started) = jobs.start_or_join(Vec::new());
+        assert!(!started && Arc::ptr_eq(&joined, &job));
         assert!(!job.is_cancelled());
-        assert!(job.try_cancel());
+        assert!(joined.try_cancel());
         assert!(job.is_cancelled());
+        assert!(!job.try_begin_write());
 
         // The sync answers a cancelled fetch with the sentinel and the job
         // reports that reason instead of a result.
@@ -525,8 +550,6 @@ mod tests {
         assert!(!job.is_running());
 
         // The newest finished job stays readable but is no longer running.
-        let jobs = MetadataSyncJobs::default();
-        assert!(jobs.claim(job).1);
         assert!(jobs.running().is_none());
         assert!(jobs.get().is_some());
     }

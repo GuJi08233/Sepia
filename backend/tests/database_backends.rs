@@ -1344,6 +1344,48 @@ async fn backend_contract(backend: Backend) {
     .await
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
+    // Age the settled key's minute and day as if restored from an older
+    // database. The hourly sweep runs even with request retention disabled.
+    let key_mark = &backend.marks(1)[0];
+    for statement in [
+        "UPDATE quota_usage SET period = CASE WHEN LENGTH(period) = 8 THEN '20000101' ELSE '200001010101' END",
+        "UPDATE quota_model_usage SET period = '200001010101'",
+    ] {
+        sqlx::query(&format!("{statement} WHERE client_key_id = {key_mark}"))
+            .bind(boundary.id)
+            .execute(&side)
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        store.enforce_retention(&Default::default()).await.unwrap();
+        let periods: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT period FROM quota_usage WHERE client_key_id = {key_mark}"
+        ))
+        .bind(boundary.id)
+        .fetch_all(&side)
+        .await
+        .unwrap();
+        assert_eq!(periods, ["lifetime"]);
+        let models: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT period FROM quota_model_usage WHERE client_key_id = {key_mark}"
+        ))
+        .bind(boundary.id)
+        .fetch_all(&side)
+        .await
+        .unwrap();
+        assert!(models.is_empty());
+        let counters = store.key_panel_quota(boundary.id).await.unwrap();
+        assert_eq!(counters["token_limit_used"], 10);
+        assert_eq!(counters["rpm_used"], 0);
+        assert_eq!(counters["tpm_used"], 0);
+        assert!(
+            store
+                .reserve_quota(boundary.id, "scoped-a", 1)
+                .await
+                .is_err()
+        );
+    }
     side.close().await;
     // The key panel's read is scoped to the key's own rows on every engine:
     // the closed hour from the rollup (the id stored as text) and the current

@@ -233,29 +233,20 @@ impl super::Store {
         output_items: &[Value],
         events: &[Value],
     ) -> Result<bool, String> {
-        let Some(transaction) = self
-            .prepare_response(
-                client_key_id,
-                id,
-                status,
-                response_json,
-                output_items,
-                events,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        transaction
-            .commit()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(true)
+        self.update_response_with_settlement(
+            client_key_id,
+            id,
+            status,
+            response_json,
+            output_items,
+            events,
+            None,
+        )
+        .await
     }
 
-    /// Streaming callers commit the response, replay and conversation together
-    /// with the request and quota, so a rejected settlement cannot be replayed.
-    pub(crate) async fn prepare_response(
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_response_with_settlement(
         &self,
         client_key_id: i64,
         id: &str,
@@ -263,6 +254,7 @@ impl super::Store {
         response_json: &Value,
         output_items: &[Value],
         events: &[Value],
+        settlement: Option<&str>,
     ) -> Result<Option<crate::database::DatabaseTransaction<'_>>, String> {
         let mut transaction = self
             .pool
@@ -291,6 +283,17 @@ impl super::Store {
                 .map_err(|error| error.to_string())?;
             return Ok(None);
         };
+        // A published relay result and any appended conversation items
+        // must always have a durable charge, even if the process exits
+        // before its next instruction. Cancellation above wins first.
+        if let Some(saved) = settlement {
+            let changed = sqlx::query("UPDATE quota_reservations SET pending_settlement = ? WHERE id = ? AND client_key_id = ?")
+                .bind(saved).bind(id).bind(client_key_id)
+                .execute(&mut transaction).await.map_err(|error| error.to_string())?;
+            if changed.rows_affected() != 1 {
+                return Err("response reservation not found".into());
+            }
+        }
         sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=?")
             .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
             .execute(&mut transaction).await.map_err(|error| error.to_string())?;
@@ -309,6 +312,60 @@ impl super::Store {
             .await?;
         }
         Ok(Some(transaction))
+    }
+
+    /// Streaming callers commit the response and quota in one transaction.
+    pub(crate) async fn prepare_response(
+        &self,
+        client_key_id: i64,
+        id: &str,
+        status: &str,
+        response_json: &Value,
+        output_items: &[Value],
+        events: &[Value],
+    ) -> Result<Option<crate::database::DatabaseTransaction<'_>>, String> {
+        self.prepare_response_with_settlement(
+            client_key_id,
+            id,
+            status,
+            response_json,
+            output_items,
+            events,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_response_with_settlement(
+        &self,
+        client_key_id: i64,
+        id: &str,
+        status: &str,
+        response_json: &Value,
+        output_items: &[Value],
+        events: &[Value],
+        settlement: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(transaction) = self
+            .prepare_response_with_settlement(
+                client_key_id,
+                id,
+                status,
+                response_json,
+                output_items,
+                events,
+                settlement,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
     }
     pub async fn response(
         &self,

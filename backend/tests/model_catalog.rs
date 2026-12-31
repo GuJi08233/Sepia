@@ -1367,6 +1367,8 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
     assert_eq!(stale.status(), 409);
 
     let version = store.config_version().await.unwrap();
+    let mut changes = state.events.subscribe();
+    let mut other_console = state.events.subscribe();
     // The request answers at once while the held source is still pending.
     let started = std::time::Instant::now();
     let sync = client
@@ -1443,8 +1445,15 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
     assert_eq!(store.config_version().await.unwrap(), version);
     assert_eq!(store.catalog_meta().await.unwrap(), (None, None));
 
-    // A second run releases the source: the job ends with the catalog applied.
-    release.add_permits(1);
+    assert!(changes.try_recv().is_err());
+    // Hold the writer so DELETE deterministically lands inside the write phase.
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("metadata-job.db").display()
+    ))
+    .await
+    .unwrap();
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let sync = client
         .post(url(path))
         .header("cookie", &cookie)
@@ -1452,7 +1461,32 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
         .await
         .unwrap();
     assert_eq!(sync.status(), 202);
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while state.metadata_sync_jobs.get().unwrap().snapshot().phase != "writing" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let late = client
+        .delete(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(late.status(), 409);
+    assert!(changes.try_recv().is_err());
+    writer.rollback().await.unwrap();
     let job = wait_for_metadata_sync(&url(path), &cookie).await;
+    for receiver in [&mut changes, &mut other_console] {
+        let domains = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(domains, ["providers", "routes"]);
+        assert!(receiver.try_recv().is_err());
+    }
     assert_eq!(job["phase"], "done");
     assert_eq!(store.config_version().await.unwrap(), version + 1);
     assert!(job["error"].is_null());
@@ -1489,4 +1523,39 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
             .unwrap()
             > 0
     );
+
+    // A rolled-back write leaves the last catalog in place without an event.
+    sqlx::query("CREATE TRIGGER reject_catalog BEFORE INSERT ON model_metadata BEGIN SELECT RAISE(FAIL, 'injected'); END")
+        .execute(&pool).await.unwrap();
+    let before = store.catalog_meta().await.unwrap();
+    let failed = sync_metadata(&url(path), &cookie).await;
+    assert_eq!(failed["phase"], "failed");
+    assert!(failed["result"].is_null());
+    assert_eq!(store.catalog_meta().await.unwrap(), before);
+    assert!(changes.try_recv().is_err());
+    sqlx::query("DROP TRIGGER reject_catalog")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Break a read used only by the subsequent snapshot refresh.
+    sqlx::query("ALTER TABLE routes RENAME TO unavailable_routes")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let degraded = sync_metadata(&url(path), &cookie).await;
+    assert_eq!(degraded["phase"], "done");
+    assert!(degraded["result"]["count"].as_u64().unwrap() > 0);
+    assert!(
+        degraded["result"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .unwrap()
+                .contains("runtime snapshot refresh failed"))
+    );
+    assert_eq!(changes.try_recv().unwrap(), ["providers", "routes"]);
+    assert!(changes.try_recv().is_err());
 }

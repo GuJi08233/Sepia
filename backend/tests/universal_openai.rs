@@ -1455,13 +1455,16 @@ async fn cooled_key_does_not_repeat_the_unauthorized_key_before_fallback() {
 }
 
 #[tokio::test]
-async fn invalid_protocol_shapes_record_each_attempt_and_retain_failover() {
+async fn protocol_fallback_requires_a_rejection_before_upstream_acceptance() {
     for recover in [false, true] {
         let upstream = serve(Router::new().fallback(post(
             move |request: axum::extract::Request| async move {
-                axum::Json(if recover && request.uri().path().ends_with("/responses") {
+                if recover && !request.uri().path().ends_with("/responses") {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
+                axum::Json(if recover {
                     json!({"id":"recovered","model":"upstream-model","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"recovered"}]}]})
-                } else { json!({}) })
+                } else { json!({}) }).into_response()
             },
         ))).await;
         let (store, key, _directory) =
@@ -1474,29 +1477,96 @@ async fn invalid_protocol_shapes_record_each_attempt_and_retain_failover() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), if recover { 200 } else { 503 });
+        assert_eq!(response.status().as_u16(), if recover { 200 } else { 422 });
         let requests = store.requests().await.unwrap();
         let attempts = store.attempts(&requests[0].id).await.unwrap();
-        assert_eq!(
-            attempts.len(),
-            2,
-            "every HTTP 200 decode failure must be visible"
-        );
-        assert_eq!(attempts[0].status, "retry");
+        assert_eq!(attempts.len(), if recover { 2 } else { 1 });
         assert_eq!(attempts[0].model, "upstream-model");
         assert!(attempts[0].provider_id.is_some());
         let error = attempts[0].error.as_deref().unwrap();
-        assert!(error.contains("missing completion choice"), "{error}");
         assert!(error.contains("chat/completions"), "{error}");
         if recover {
+            assert_eq!(attempts[0].status, "retry");
             assert_eq!(attempts[1].status, "success");
             assert_eq!(requests[0].status, "success");
         } else {
-            let error = attempts[1].error.as_deref().unwrap();
-            assert!(error.contains("missing response output"), "{error}");
-            assert!(error.contains("responses"), "{error}");
+            assert_eq!(attempts[0].status, "failed");
+            assert!(error.contains("missing completion choice"), "{error}");
             assert_eq!(requests[0].status, "failed");
             assert!(!requests[0].errors.is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn persistent_background_local_failures_report_the_original_accepted_request() {
+    use std::time::Duration;
+    for queued in [false, true] {
+        let upstream = serve(
+            Router::new()
+                .route(
+                    "/v1/responses",
+                    post(move || async move {
+                        if queued {
+                            r#"{"id":"resp_job","status":"queued"}"#
+                        } else {
+                            "{"
+                        }
+                    }),
+                )
+                .route("/v1/responses/{id}", axum::routing::get(|| async { "{" })),
+        )
+        .await;
+        let (store, key, _dir) =
+            store_with_route("poll.db", ProviderProtocol::OpenAIResponsesOnly, upstream).await;
+        let address = gateway(&store).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}/v1/responses");
+        let created: Value = client.post(&url).bearer_auth(&key)
+            .json(&json!({"model":"chat","input":"work","background":true,"tools":[{"type":"clock"}],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let id = created["id"].as_str().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let value: Value = client
+                    .get(format!("{url}/{id}"))
+                    .bearer_auth(&key)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if !matches!(value["status"].as_str(), Some("queued" | "in_progress")) {
+                    break value;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "failed");
+        let error = &result["error"];
+        assert_eq!(error["code"], "upstream_result_unknown");
+        assert_eq!(error["stage"], "background_poll");
+        assert_eq!(error["request_id"], id.strip_prefix("resp_").unwrap());
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["upstream_accepted"], true);
+        let replay = client
+            .get(format!("{url}/{id}?stream=true"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let event = json!({"type":"response.failed","sequence_number":0,"response":result});
+        assert_eq!(replay, format!("event: response.failed\ndata: {event}\n\n"));
+        assert_eq!(store.requests().await.unwrap().len(), 1);
     }
 }

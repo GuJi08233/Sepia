@@ -143,15 +143,14 @@ pub(crate) async fn poll_persistent_response(
     headers: HeaderMap,
     response: reqwest::Response,
     timeout: std::time::Duration,
-) -> serde_json::Value {
-    use serde_json::{Value, json};
-    let failed = |message: &str| json!({"status":"failed","output":[],"error":{"code":"server_error","message":message}});
-    let Ok(mut value) = read_persistent_json(response).await else {
-        return failed("invalid upstream background submission response");
-    };
+) -> Result<serde_json::Value, &'static str> {
+    use serde_json::Value;
+    // Local failures must reach the accepted-POST path. Only the upstream
+    // itself can author a terminal failed response.
+    let mut value = read_persistent_json(response).await?;
     let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
     if !active(&value) {
-        return value;
+        return Ok(value);
     }
     let Some(id) = value["id"].as_str().filter(|id| {
         id.starts_with("resp_")
@@ -160,7 +159,7 @@ pub(crate) async fn poll_persistent_response(
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     }) else {
-        return failed("invalid upstream background response id");
+        return Err("invalid upstream background response id");
     };
     let mut poll = PersistentPoll {
         client: client.clone(),
@@ -199,19 +198,14 @@ pub(crate) async fn poll_persistent_response(
         }
         Ok(value)
     };
-    match tokio::time::timeout(
+    let value = tokio::time::timeout(
         std::time::Duration::from_secs(PERSISTENT_TIMEOUT_SECONDS),
         wait,
     )
     .await
-    {
-        Ok(Ok(value)) => {
-            poll.active = false;
-            value
-        }
-        Ok(Err(message)) => failed(message),
-        Err(_) => failed("upstream background polling timed out"),
-    }
+    .map_err(|_| "upstream background polling timed out")??;
+    poll.active = false;
+    Ok(value)
 }
 
 pub(crate) async fn read_persistent_json(
@@ -259,6 +253,8 @@ pub struct Overrides {
 /// forwarded the request, so it must never count against proxy health.
 #[derive(Debug)]
 pub struct RelayError {
+    /// Actual host POST headers survive a failing plugin invocation.
+    pub accepted_post: Option<StatusCode>,
     pub message: String,
     pub proxy_fault: bool,
     /// A session is offline or busy. A reconnect can restore it immediately.
@@ -278,6 +274,7 @@ impl RelayError {
         Self {
             message: message.into(),
             proxy_fault: false,
+            accepted_post: None,
             session_unavailable: false,
             timed_out: false,
         }
@@ -288,6 +285,7 @@ impl RelayError {
         Self {
             message: "upstream timed out".into(),
             proxy_fault: false,
+            accepted_post: None,
             session_unavailable: false,
             timed_out: true,
         }
@@ -300,6 +298,7 @@ impl RelayError {
                 "upstream unavailable".into()
             },
             proxy_fault: error.is_connect(),
+            accepted_post: None,
             session_unavailable: false,
             timed_out: error.is_timeout(),
         }
@@ -428,7 +427,7 @@ pub async fn json_response(
     inbound: crate::server::InboundProtocol,
     response: ChatResponse,
     context: Option<&crate::responses::ResponseContext>,
-    response_state: Option<(i64, String)>,
+    response_state: Option<(i64, &mut crate::lifecycle::RequestGuard)>,
     state: &crate::server::AppState,
 ) -> Response<Body> {
     let value = match inbound {
@@ -440,10 +439,9 @@ pub async fn json_response(
             let value = context
                 .map(|context| crate::responses::encode_response_with_context(&response, context))
                 .unwrap_or_else(|| crate::responses::encode_response(&response));
-            if let (Some((client_key, id)), Some(context)) = (&response_state, context)
+            if let (Some((client_key, guard)), Some(context)) = (response_state, context)
                 && (context.store || context.background)
             {
-                let id = id.strip_prefix("resp_").unwrap_or(id);
                 let output = crate::responses::output_items(&response);
                 let status = value
                     .get("status")
@@ -478,9 +476,8 @@ pub async fn json_response(
                     events.push(StreamEvent::Stop(response.finish_reason));
                     record_response_events(&mut recorded, &encoder.encode(&events));
                 }
-                match state
-                    .store
-                    .update_response(*client_key, id, status, &value, &output, &recorded)
+                match guard
+                    .publish_response(client_key, status, &value, &output, &recorded)
                     .await
                 {
                     Ok(true) => {}
@@ -491,7 +488,8 @@ pub async fn json_response(
                         );
                     }
                     Err(_) => {
-                        let _ = state.store.fail_active_response(*client_key, id).await;
+                        // The caller records the non-retryable failure before
+                        // the admission guard falls back to generic cleanup.
                         return crate::server::error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "response state unavailable",
@@ -758,12 +756,13 @@ pub(crate) async fn anthropic_replay(
     mut response: reqwest::Response,
     state: &crate::server::AppState,
     model: &str,
+    meter: impl Fn(&StreamEvent),
 ) -> Result<StreamFeed, StreamPreparationError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("upstream body error: {error}"))?
+        .map_err(|error| StreamPreparationError::Other(format!("upstream body error: {error}")))?
     {
         if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
             return Err(StreamPreparationError::Other(
@@ -772,8 +771,9 @@ pub(crate) async fn anthropic_replay(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid upstream JSON: {error}"))?;
+    let value = serde_json::from_slice(&bytes).map_err(|error| {
+        StreamPreparationError::Other(format!("invalid upstream JSON: {error}"))
+    })?;
     let value = match crate::plugin::rewrite_response(state, model, &value).await {
         Ok(value) => value,
         Err(crate::plugin::HookError::SubscriptionsUnavailable(event)) => {
@@ -786,19 +786,22 @@ pub(crate) async fn anthropic_replay(
         }
         Err(crate::plugin::HookError::Execution(message)) => return Err(message.into()),
     };
-    let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)?;
+    let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)
+        .map_err(StreamPreparationError::Other)?;
     let mut events: Vec<_> = decoded
         .content
         .into_iter()
         .map(StreamEvent::Content)
         .collect();
-    events.push(StreamEvent::Usage {
+    let usage = StreamEvent::Usage {
         input_tokens: decoded.input_tokens,
         output_tokens: decoded.output_tokens,
         cached_tokens: decoded.cached_tokens,
         cache_write_tokens: decoded.cache_write_tokens,
         reasoning_tokens: decoded.reasoning_tokens,
-    });
+    };
+    meter(&usage);
+    events.push(usage);
     events.push(StreamEvent::Stop(decoded.finish_reason));
     Ok(Box::pin(futures_util::stream::iter([Ok(events)])))
 }
@@ -816,6 +819,7 @@ pub(crate) fn upstream_events(
     response: reqwest::Response,
     protocol: Protocol,
     idle: u64,
+    meter: impl Fn(&StreamEvent) + Send + 'static,
 ) -> StreamFeed {
     Box::pin(async_stream::try_stream! {
         let mut bytes = response.bytes_stream();
@@ -828,8 +832,11 @@ pub(crate) fn upstream_events(
             let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
             let mut remaining = chunk.as_ref();
             while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
-                let events = decoder.decode(&frame).map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
+                let events = decoder
+                    .decode_metered(&frame, &meter)
+                    .map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
                 if !events.is_empty() { yield events; }
+                if decoder.is_done() { return; }
             }
         }
     })
@@ -838,7 +845,7 @@ pub(crate) fn upstream_events(
 pub(crate) async fn admit_stream(
     mut feed: StreamFeed,
     retry_empty: bool,
-) -> Result<StreamFeed, String> {
+) -> Result<Option<StreamFeed>, String> {
     use crate::protocol::{ContentBlock, FinishReason};
     use StreamEvent::*;
     // A whitespace-only delta can be indentation. Keep the prefix until the
@@ -847,6 +854,7 @@ pub(crate) async fn admit_stream(
     let mut prefix = Vec::new();
     let mut prefix_bytes = 0usize;
     let mut usage = None;
+    let mut empty_stop = false;
     while let Some(batch) = feed.next().await {
         let batch = batch?;
         if batch.iter().any(|event| match event {
@@ -859,9 +867,9 @@ pub(crate) async fn admit_stream(
             // Chat can send usage in a separate frame after finish_reason.
             prefix.extend(usage);
             prefix.extend(batch);
-            return Ok(Box::pin(
+            return Ok(Some(Box::pin(
                 futures_util::stream::iter([Ok(prefix)]).chain(feed),
-            ));
+            )));
         }
         for event in batch {
             match &event {
@@ -873,6 +881,11 @@ pub(crate) async fn admit_stream(
                     prefix.push(event);
                 }
                 Usage { .. } => usage = Some(event),
+                // Chat usage can follow the stop. Drain the tail before
+                // deciding to retry so it is charged to this attempt.
+                Stop(FinishReason::Stop | FinishReason::ToolUse) if retry_empty => {
+                    empty_stop = true
+                }
                 Stop(_) => {
                     return Err(
                         "upstream stream ended without text, reasoning or tool calls".into(),
@@ -882,7 +895,11 @@ pub(crate) async fn admit_stream(
             }
         }
     }
-    Err("upstream stream ended without text, reasoning or tool calls".into())
+    if empty_stop {
+        Ok(None)
+    } else {
+        Err("upstream stream ended without text, reasoning or tool calls".into())
+    }
 }
 
 fn stream_error(inbound: &crate::server::InboundProtocol, message: &str) -> String {
@@ -956,8 +973,10 @@ pub(crate) fn stream_response(
         let mut stopped = false;
         let mut terminal = None;
         let mut usage = (0, 0, 0, 0, 0);
-        // Keep the configured-price snapshot even for streams without a usage frame.
-        context.guard.remember_stream_usage(0, 0, context.pricing.charge(0, 0, 0, 0));
+        // Admission may already have metered a start frame without emitting usage.
+        if context.guard.stream_usage().is_none() {
+            context.guard.remember_stream_usage(0, 0, context.pricing.charge(0, 0, 0, 0));
+        }
         // Accumulated delta TEXT (Unicode code points), not tokens: OpenAI and
         // Responses upstreams report usage only in the final frame.
         let mut output_chars: u64 = 0;
@@ -1073,6 +1092,12 @@ pub(crate) fn stream_response(
             &model,
             status == "success",
         );
+        // A normalizer can retain the last decoded batch when the upstream
+        // fails. Settle the latest measured counters, even in that case.
+        if let Some((input, output, _)) = context.guard.stream_usage() {
+            usage.0 = input;
+            usage.1 = output;
+        }
         let capture_truncation = capture.truncation();
         let response = capture.into_content().map(|content| {
             let mut response = crate::protocol::ChatResponse::from_content(context.request_id.clone(), context.model.clone(), content, if stopped && !failed { terminal_reason.unwrap_or(crate::protocol::FinishReason::Stop) } else { crate::protocol::FinishReason::Other }, usage.0, usage.1);

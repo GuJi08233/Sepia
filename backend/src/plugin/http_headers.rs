@@ -39,7 +39,7 @@ pub(super) fn validated_http_headers(input: Option<&Value>) -> Result<HeaderMap,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::{Manifest, host_http};
+    use crate::plugin::{HttpTrace, Manifest, host_http};
     use serde_json::json;
 
     #[test]
@@ -96,9 +96,14 @@ mod tests {
         }))
         .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let fault = AtomicBool::new(false);
-        let health = Mutex::new(Vec::new());
-        let send = |payload| host_http(&client, &manifest, payload, Some(&fault), Some(&health));
+        let fault = Arc::new(AtomicBool::new(false));
+        let health = Arc::new(Mutex::new(Vec::new()));
+        let trace = HttpTrace {
+            connect_fault: Some(fault.clone()),
+            proxy_health: Some(health.clone()),
+            ..Default::default()
+        };
+        let send = |payload| host_http(&client, &manifest, payload, &trace);
         let allowed = json!({"Accept": "text/plain", "X-Mode": "compact"});
         for name in [
             "Authorization",

@@ -159,6 +159,26 @@ pub async fn create_response(
         return error(StatusCode::BAD_REQUEST, message);
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
+    // Claim the original payload before creating a second stored response or
+    // queuing another background job. History expansion can change on replay.
+    let claimed = if headers.contains_key("idempotency-key") {
+        match crate::server::submission::begin(
+            &state,
+            &headers,
+            &id,
+            client.id,
+            crate::ProviderProtocol::OpenAIResponses,
+            &model,
+            &root,
+        )
+        .await
+        {
+            Ok(guard) => Some(guard),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     let id_for_task = id.clone();
     let background_inbound = crate::server::InboundProtocol::OpenAIResponses;
     let background_state = state.clone();
@@ -182,6 +202,9 @@ pub async fn create_response(
             .await
             .is_err()
     {
+        if let Some(guard) = claimed {
+            guard.reject("failed").await;
+        }
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "response state unavailable",
@@ -227,7 +250,7 @@ pub async fn create_response(
                         )
                         .await;
                 }
-                let response = crate::server::relay(
+                let response = crate::server::relay_with_claim(
                     background_state,
                     background_headers,
                     background_inbound,
@@ -238,6 +261,7 @@ pub async fn create_response(
                         id: id_for_task,
                         input_items: input,
                     }),
+                    claimed,
                 )
                 .await;
                 response_guard.finish_admission(response.status()).await;
@@ -247,7 +271,7 @@ pub async fn create_response(
         let value = json!({"id":format!("resp_{id}"),"object":"response","created_at":0,"status":"queued","output":[],"model":model,"background":true,"store":store,"previous_response_id":previous,"conversation":conversation.map(|id| json!({"id":id})),"error":null,"incomplete_details":null,"usage":null,"tools":root.get("tools").cloned().unwrap_or(json!([])),"tool_choice":root.get("tool_choice").cloned().unwrap_or(json!("auto")),"parallel_tool_calls":root.get("parallel_tool_calls").cloned().unwrap_or(json!(true))});
         return Json(value).into_response();
     }
-    let response = crate::server::relay(
+    let response = crate::server::relay_with_claim(
         state,
         headers,
         crate::server::InboundProtocol::OpenAIResponses,
@@ -258,6 +282,7 @@ pub async fn create_response(
             id,
             input_items: input,
         }),
+        claimed,
     )
     .await;
     response_guard.finish_admission(response.status()).await;
@@ -706,7 +731,7 @@ async fn authorize(
         Err((status, message)) => error(status, message),
     }
 }
-fn placeholder(stored: &StoredResponse) -> Value {
+pub(crate) fn placeholder(stored: &StoredResponse) -> Value {
     json!({"id":format!("resp_{}",stored.id),"object":"response","created_at":0,"status":stored.status,"output":stored.output_items,"model":stored.model,"background":stored.background,"store":true,"previous_response_id":stored.previous_response_id,"conversation":stored.conversation_id.as_ref().map(|id| json!({"id":id})),"error":if stored.status == "failed" { json!({"code":"server_error","message":"Response execution failed"}) } else { Value::Null },"incomplete_details":null,"usage":null})
 }
 pub fn router(state: AppState) -> axum::Router<AppState> {

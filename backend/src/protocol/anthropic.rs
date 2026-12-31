@@ -544,9 +544,29 @@ impl Encoder {
         output
     }
 }
+impl super::AnthropicState {
+    fn usage(&self) -> Result<StreamEvent, String> {
+        validate_usage(
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_tokens,
+            self.cache_write_tokens,
+            0,
+        )?;
+        Ok(StreamEvent::Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: 0,
+        })
+    }
+}
+
 pub fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::AnthropicState,
+    meter: &impl Fn(&StreamEvent),
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
     match root.get("type").and_then(Value::as_str) {
@@ -559,13 +579,7 @@ pub fn decode_sse(
                 state.input_tokens = normalized_input(usage)?;
                 state.output_tokens = usage_token(usage, "output_tokens")?;
                 (state.cached_tokens, state.cache_write_tokens, _) = usage_details(usage)?;
-                validate_usage(
-                    state.input_tokens,
-                    state.output_tokens,
-                    state.cached_tokens,
-                    state.cache_write_tokens,
-                    0,
-                )?;
+                meter(&state.usage()?);
             }
             output.push(StreamEvent::Start {
                 id: message
@@ -691,20 +705,7 @@ pub fn decode_sse(
                 {
                     state.output_tokens = output_tokens;
                 }
-                validate_usage(
-                    state.input_tokens,
-                    state.output_tokens,
-                    state.cached_tokens,
-                    state.cache_write_tokens,
-                    0,
-                )?;
-                output.push(StreamEvent::Usage {
-                    input_tokens: state.input_tokens,
-                    output_tokens: state.output_tokens,
-                    cached_tokens: state.cached_tokens,
-                    cache_write_tokens: state.cache_write_tokens,
-                    reasoning_tokens: 0,
-                });
+                output.push(state.usage()?);
             }
             if let Some(reason) = root
                 .get("delta")

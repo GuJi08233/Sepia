@@ -385,11 +385,34 @@ fn terminal(
     state: &mut super::ResponsesState,
     response: &Value,
     reason: FinishReason,
+    meter: &impl Fn(&StreamEvent),
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
     if state.finished {
         return Ok(output);
     }
+    state.finished = true;
+    let usage = terminal_usage(response)?;
+    // Some providers send the entire answer only in the final snapshot.
+    // Once deltas have supplied output, replaying the snapshot duplicates it.
+    if !state.output_seen && response.get("output").is_some() {
+        let content = output_items(object(response)?, false).inspect_err(|_| {
+            if let Some(usage) = &usage {
+                meter(usage);
+            }
+        })?;
+        output.extend(content.into_iter().map(StreamEvent::Content));
+    }
+    if let Some(usage) = usage {
+        meter(&usage);
+        output.push(usage);
+    }
+    state.text = TextState::default();
+    output.push(StreamEvent::Stop(reason));
+    Ok(output)
+}
+
+fn terminal_usage(response: &Value) -> Result<Option<StreamEvent>, String> {
     if let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) {
         if !usage.is_object() {
             return Err("usage must be a JSON object".into());
@@ -404,18 +427,15 @@ fn terminal(
             cache_write_tokens,
             reasoning_tokens,
         )?;
-        output.push(StreamEvent::Usage {
+        return Ok(Some(StreamEvent::Usage {
             input_tokens,
             output_tokens,
             cached_tokens,
             cache_write_tokens,
             reasoning_tokens,
-        });
+        }));
     }
-    state.finished = true;
-    state.text = TextState::default();
-    output.push(StreamEvent::Stop(reason));
-    Ok(output)
+    Ok(None)
 }
 
 // Part indices are local to a Responses output item. Retain only unfinished
@@ -500,6 +520,7 @@ fn event_index(root: &Map<String, Value>, key: &str) -> Result<usize, String> {
 pub fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::ResponsesState,
+    meter: &impl Fn(&StreamEvent),
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
     match root.get("type").and_then(Value::as_str) {
@@ -655,16 +676,28 @@ pub fn decode_sse(
                         })
                     });
             let reason = response_finish(object(response)?, has_tool_call);
-            output.extend(terminal(state, response, reason)?);
+            output.extend(terminal(state, response, reason, meter)?);
         }
         Some("response.incomplete") => {
             let response = root.get("response").ok_or("missing response")?;
             let reason = response_finish(object(response)?, false);
-            output.extend(terminal(state, response, reason)?);
+            output.extend(terminal(state, response, reason, meter)?);
         }
-        Some("response.failed") | Some("error") => return Err("upstream stream error".into()),
+        Some("response.failed") | Some("error") => {
+            if let Some(response) = root.get("response")
+                && let Some(usage) = terminal_usage(response)?
+            {
+                meter(&usage);
+            }
+            return Err("upstream stream error".into());
+        }
         _ => {}
     }
+    state.output_seen |= output.iter().any(|event| match event {
+        StreamEvent::Delta(text) => !text.trim().is_empty(),
+        StreamEvent::Content(_) | StreamEvent::ToolCallStart { .. } => true,
+        _ => false,
+    });
     Ok(output)
 }
 
@@ -685,7 +718,7 @@ mod tests {
                 let event = json!({"type":"response.output_text.delta",
                     "output_index":index,"delta":chunk});
                 assert_eq!(
-                    decode_sse(event.as_object().unwrap(), &mut state).unwrap(),
+                    decode_sse(event.as_object().unwrap(), &mut state, &|_| {}).unwrap(),
                     [StreamEvent::Delta(chunk.clone())]
                 );
             }
@@ -699,7 +732,7 @@ mod tests {
                 terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
             }
             assert_eq!(
-                decode_sse(terminal.as_object().unwrap(), &mut state).unwrap(),
+                decode_sse(terminal.as_object().unwrap(), &mut state, &|_| {}).unwrap(),
                 [
                     StreamEvent::Usage {
                         input_tokens: 7,
@@ -721,7 +754,7 @@ mod tests {
                 terminal,
             ] {
                 assert!(
-                    decode_sse(late.as_object().unwrap(), &mut state)
+                    decode_sse(late.as_object().unwrap(), &mut state, &|_| {})
                         .unwrap()
                         .is_empty()
                 );

@@ -423,7 +423,38 @@ impl Store {
         } = attempt;
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
+        // A cancelled future can leave an insert queued behind guard cleanup.
+        // Check the parent and insert under the same writer lock as settlement.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if sqlx::query("SELECT 1 FROM requests WHERE id = ? AND status IN ('pending', 'routing')")
+            .bind(request_id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("request is no longer active".into());
+        }
+        let insert = sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(request_id)
+            .bind(provider_id)
+            .bind(provider_key_id)
+            .bind(model)
+            .bind(status)
+            .bind(error)
+            .bind(input_tokens)
+            .bind(output_tokens)
+            .bind(latency_ms)
+            .bind(Utc::now().to_rfc3339());
+        let id = crate::database::insert_id(&mut tx, self.pool.kind(), insert)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(id)
     }
     /// Overwrites the streaming placeholder with the terminal attempt outcome;
     /// the row keeps its id, so attempt ordering and per-request attempt counts
@@ -867,6 +898,11 @@ impl Store {
         if deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }
+        // Quota retention is independent of body history (including "keep
+        // forever"). Compaction changes neither user-visible totals nor the
+        // number of deleted request/audit records reported by this sweep.
+        self.compact_quota(&Utc::now().format("%Y%m%d").to_string())
+            .await?;
         Ok(deleted)
     }
     /// Startup recovery: a `pending`/`routing` row can only be finished by the

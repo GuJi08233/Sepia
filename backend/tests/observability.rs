@@ -741,20 +741,18 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
         .finish_request(&routing, "routing", 0, 0, 0)
         .await
         .unwrap();
-    store
-        .begin_streaming_attempt(sepia_gateway::observability::NewAttempt {
-            request_id: &routing,
-            provider_id: None,
-            provider_key_id: None,
-            model: "m",
-            status: "streaming",
-            error: None,
-            input_tokens: 0,
-            output_tokens: 0,
-            latency_ms: 12,
-        })
-        .await
-        .unwrap();
+    let placeholder = || sepia_gateway::observability::NewAttempt {
+        request_id: &routing,
+        provider_id: None,
+        provider_key_id: None,
+        model: "m",
+        status: "streaming",
+        error: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        latency_ms: 12,
+    };
+    store.begin_streaming_attempt(placeholder()).await.unwrap();
     let done = store
         .begin_request(key.id, ProviderProtocol::OpenAI, "m")
         .await
@@ -780,6 +778,13 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
     assert_eq!(status_of(&pending), "cancelled");
     assert_eq!(status_of(&routing), "cancelled");
     assert_eq!(status_of(&done), "success");
+    // A delayed insert must not reopen a stream after cancellation won.
+    assert!(
+        restarted
+            .begin_streaming_attempt(placeholder())
+            .await
+            .is_err()
+    );
     let attempts = restarted.attempts(&routing).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status, "cancelled");

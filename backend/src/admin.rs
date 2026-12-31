@@ -1964,11 +1964,16 @@ pub(crate) async fn sync_model_metadata_value(
     // Prices/contexts feed cost-optimized and context-fit ordering.
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
-        state.events.publish(&["providers", "routes"]);
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot".to_string(),
-        ));
+        let warning = "configuration saved; runtime snapshot refresh failed; the gateway is still serving the previous runtime snapshot";
+        if let Some(job) = job {
+            // The catalog committed. Return its summary and let the job publish
+            // the same single invalidation as for a successful refresh.
+            warnings.push(warning.to_string());
+            job.set_warnings(&warnings);
+        } else {
+            state.events.publish(&["providers", "routes"]);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, warning.to_string()));
+        }
     }
     let (_, fetched_at) = state.store.catalog_meta().await.unwrap_or((None, None));
     Ok(

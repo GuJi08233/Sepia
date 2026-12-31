@@ -108,6 +108,9 @@ const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
     ("client_keys", "client_key_nonce"),
     ("client_keys", "client_key_ciphertext"),
     ("requests", "priced"),
+    ("requests", "submission_hash"),
+    ("requests", "payload_hash"),
+    ("quota_reservations", "pending_settlement"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.

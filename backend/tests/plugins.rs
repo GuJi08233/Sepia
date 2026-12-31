@@ -1790,8 +1790,9 @@ async fn probe_plugin_gateway(
     (provider.id, key.plaintext)
 }
 
-fn fetch_verdict_wasm(url: &str, sends: usize, status: u16, trap: bool) -> Vec<u8> {
-    let call = json!({"capability":"http.request","payload":{"url":url}}).to_string();
+fn fetch_verdict_wasm(url: &str, method: &str, sends: usize, status: u16, trap: bool) -> Vec<u8> {
+    let call =
+        json!({"capability":"http.request","payload":{"url":url,"method":method}}).to_string();
     let body = json!({"id":"chat_1","model":"plugin-chat","choices":[{"index":0,"message":{"role":"assistant","content":"cached"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}});
     let output = json!({"status":status,"body":body.to_string()}).to_string();
     let calls = format!("i32.const 8192 i32.const {} call $http drop ", call.len()).repeat(sends);
@@ -1803,6 +1804,82 @@ fn fetch_verdict_wasm(url: &str, sends: usize, status: u16, trap: bool) -> Vec<u
     wat::parse_str(format!(
         "(module (import \"env\" \"host_call\" (func $http (param i32 i32) (result i64))) (memory (export \"memory\") 1) (data (i32.const 0) {output:?}) (data (i32.const 8192) {call:?}) (func (export \"handle\") (param i32 i32) (result i64) {calls} {finish}))"
     )).unwrap()
+}
+
+#[tokio::test]
+async fn accepted_plugin_post_never_falls_through_to_a_backup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = serve(Router::new().fallback(axum::routing::post(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { "{}" }
+    })))
+    .await;
+    let target = format!("http://{upstream}");
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("accepted.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let (plugin, key) =
+        probe_plugin_gateway(&store, &state, &client, &base, &cookie, &target, "").await;
+    let backup = store
+        .create_provider(
+            NewProvider {
+                name: "backup".into(),
+                protocol: ProviderProtocol::OpenAIChatOnly,
+                endpoint: target.clone(),
+                models: vec!["other".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            &[],
+            &state.keys,
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "guarded".into(),
+            name: "guarded".into(),
+            description: String::new(),
+            patterns: vec!["guarded".into()],
+            provider_id: plugin,
+            model: "plugin-chat".into(),
+            is_default: false,
+            list_members: false,
+            candidates: vec![(plugin, "plugin-chat".into()), (backup.id, "other".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    for trap in [true, false] {
+        let mut record = store.plugin("probe").await.unwrap().unwrap();
+        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), "POST", 1, 503, trap);
+        store.insert_plugin(&record, true).await.unwrap();
+        state.plugins.write().await.reload(&store).await.unwrap();
+        let response = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+            .json(&json!({"model":"guarded","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["stage"], "plugin_fetch");
+        assert_eq!(body["error"]["upstream_status"], 200);
+        assert_eq!(body["error"]["retryable"], false);
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
@@ -1862,7 +1939,13 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         (1, 200, true, 200, 0, false),
     ] {
         let mut record = store.plugin("probe").await.unwrap().unwrap();
-        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, synthetic_status, trap);
+        record.wasm = fetch_verdict_wasm(
+            &format!("{target}/fetch"),
+            "GET",
+            sends,
+            synthetic_status,
+            trap,
+        );
         store.insert_plugin(&record, true).await.unwrap();
         state.plugins.write().await.reload(&store).await.unwrap();
         *mode.lock().unwrap() = wire_status;
@@ -1950,7 +2033,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
     ] {
         *mode.lock().unwrap() = wire_status;
         let mut record = store.plugin("probe").await.unwrap().unwrap();
-        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), sends, status, trap);
+        record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), "GET", sends, status, trap);
         store.insert_plugin(&record, true).await.unwrap();
         state.plugins.write().await.reload(&store).await.unwrap();
         for probe in [false, true] {
@@ -2023,7 +2106,7 @@ async fn plugin_fetch_health_uses_actual_wasm_http_sends_even_when_guest_lies_or
         .await;
     assert_eq!(dead_selection.entry_id, Some(dead.id));
     let mut record = store.plugin("probe").await.unwrap().unwrap();
-    record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), 2, 200, false);
+    record.wasm = fetch_verdict_wasm(&format!("{target}/fetch"), "GET", 2, 200, false);
     store.insert_plugin(&record, true).await.unwrap();
     state.plugins.write().await.reload(&store).await.unwrap();
     seed_failure(&store, dead_pool.id, dead.id).await;

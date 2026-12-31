@@ -232,6 +232,7 @@ impl SessionSummary {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Settlement {
     pub status: &'static str,
     reason: &'static str,

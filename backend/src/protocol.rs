@@ -32,6 +32,7 @@ pub struct ResponsesState {
     calls: std::collections::BTreeMap<usize, openai_responses::FunctionCallState>,
     next_call: usize,
     text: openai_responses::TextState,
+    output_seen: bool,
     reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
 }
@@ -153,6 +154,7 @@ pub fn decode_sse(protocol: Protocol, input: &str) -> Result<Vec<StreamEvent>, S
 pub struct SseDecoder {
     protocol: Protocol,
     openai: OpenAIState,
+    done: bool,
     anthropic: AnthropicState,
     responses: ResponsesState,
     gemini_started: bool,
@@ -168,8 +170,25 @@ impl SseDecoder {
         }
     }
     pub fn decode(&mut self, frame: &str) -> Result<Vec<StreamEvent>, String> {
+        self.decode_metered(frame, |_| {})
+    }
+
+    // A Chat finish_reason may still be followed by the usage frame.
+    // Only the protocol terminator closes the feed independently of HTTP EOF.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done || self.responses.finished
+    }
+
+    pub(crate) fn decode_metered(
+        &mut self,
+        frame: &str,
+        meter: impl Fn(&StreamEvent),
+    ) -> Result<Vec<StreamEvent>, String> {
         let mut output = Vec::new();
         for block in frame.replace("\r\n", "\n").split("\n\n") {
+            if self.is_done() {
+                break;
+            }
             let data = block
                 .lines()
                 .filter_map(|line| {
@@ -182,15 +201,22 @@ impl SseDecoder {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if data.is_empty() || data == "[DONE]" {
+            if data.is_empty() {
                 continue;
+            }
+            if data == "[DONE]" {
+                self.done = true;
+                break;
             }
             let value: Value =
                 serde_json::from_str(&data).map_err(|_| "invalid upstream SSE JSON".to_string())?;
             let root = object(&value)?;
-            output.extend(match self.protocol {
+            let events = match self.protocol {
                 Protocol::OpenAI => openai::decode_sse(root, &mut self.openai)?,
-                Protocol::Anthropic => anthropic::decode_sse(root, &mut self.anthropic)?,
+                Protocol::Anthropic => {
+                    self.done = root.get("type").and_then(Value::as_str) == Some("message_stop");
+                    anthropic::decode_sse(root, &mut self.anthropic, &meter)?
+                }
                 Protocol::Gemini => gemini::decode_sse(
                     value,
                     &mut self.gemini_started,
@@ -198,9 +224,11 @@ impl SseDecoder {
                     &mut self.gemini_next_tool_index,
                 )?,
                 Protocol::OpenAIResponses => {
-                    openai_responses::decode_sse(root, &mut self.responses)?
+                    openai_responses::decode_sse(root, &mut self.responses, &meter)?
                 }
-            });
+            };
+            events.iter().for_each(&meter);
+            output.extend(events);
         }
         Ok(output)
     }

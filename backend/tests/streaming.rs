@@ -120,33 +120,17 @@ async fn failed_first_candidate_fails_over_and_records_attempts() {
     assert_eq!(attempts[2].status, "success");
 }
 
-#[tokio::test]
-async fn stream_body_disconnect_before_output_fails_over() {
-    let failed = serve(Router::new().fallback(post(|| async {
-        let chunks = async_stream::stream! {
-            yield Ok(": connected\n\n");
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            yield Err(std::io::Error::other("upstream disconnected"));
-        };
-        (
-            [("content-type", "text/event-stream")],
-            axum::body::Body::from_stream(chunks),
-        )
-    })))
-    .await;
-    let success = serve(Router::new().fallback(post(|| async {
-        (
-            [("content-type", "text/event-stream")],
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
-        )
-    })))
-    .await;
+async fn stream_gateway_with_backup(
+    primary: SocketAddr,
+    protocol: ProviderProtocol,
+    backup: SocketAddr,
+) -> (SocketAddr, Store, String, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("stream-retry.db"))
         .await
         .unwrap();
-    let first = provider(&store, "broken", ProviderProtocol::OpenAI, failed).await;
-    let second = provider(&store, "working", ProviderProtocol::OpenAI, success).await;
+    let first = provider(&store, "primary", protocol, primary).await;
+    let second = provider(&store, "backup", ProviderProtocol::OpenAI, backup).await;
     store
         .create_route(NewRoute {
             slug: "chat".into(),
@@ -179,21 +163,47 @@ async fn stream_body_disconnect_before_output_fails_over() {
         .await
         .unwrap();
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    (address, store, key.plaintext, directory)
+}
+
+#[tokio::test]
+async fn stream_body_disconnect_after_2xx_does_not_resubmit() {
+    let failed = serve(Router::new().fallback(post(|| async {
+        let chunks = async_stream::stream! {
+            yield Ok(": connected\n\n");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            yield Err(std::io::Error::other("upstream disconnected"));
+        };
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(chunks),
+        )
+    })))
+    .await;
+    let success = serve(Router::new().fallback(post(|| async {
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+    })))
+    .await;
+    let (address, store, key, _directory) =
+        stream_gateway_with_backup(failed, ProviderProtocol::OpenAI, success).await;
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/chat/completions"))
-        .bearer_auth(&key.plaintext)
+        .bearer_auth(&key)
         .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    let body = response.text().await.unwrap();
-    assert!(body.contains("recovered"), "{body}");
-    assert!(!body.contains("server_error"), "{body}");
+    assert_eq!(response.status(), 422);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["stage"], "stream_admission");
     let requests = store.requests().await.unwrap();
     let attempts = store.attempts(&requests[0].id).await.unwrap();
-    assert_eq!(attempts.first().unwrap().status, "retry");
-    assert_eq!(attempts.last().unwrap().status, "success");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
 }
 
 #[tokio::test]
@@ -436,7 +446,7 @@ async fn responses_stream_is_converted_to_openai_sse() {
         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"stream\"}\n\n",
         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ed\"}\n\n",
         "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"text\":\"streamed\"}\n\n",
-        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"upstream-model\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n"
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"upstream-model\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n"
     );
     let upstream = serve(Router::new().fallback(post(move || async move {
         axum::response::Response::builder()
@@ -1197,7 +1207,7 @@ async fn anthropic_stop_sequence_and_refusal_streams_complete_successfully() {
 /// client's, delivered as a success.
 #[tokio::test]
 async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
-    let reasoning = serve(Router::new().fallback(post(|| async {
+    let reasoning = serve(Router::new().route("/v1/chat/completions", post(|| async {
         axum::Json(json!({"id":"think-1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"thinking only"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":9,"total_tokens":13,"completion_tokens_details":{"reasoning_tokens":9}}}))
     })))
     .await;
@@ -1215,6 +1225,14 @@ async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
         .unwrap();
     let first = provider(&store, "reasoning", ProviderProtocol::OpenAI, reasoning).await;
     let second = provider(&store, "fallback", ProviderProtocol::OpenAI, success).await;
+    store
+        .set_model_price(first, "upstream-model", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    store
+        .set_model_price(second, "upstream-model", 1_000_000, 1_000_000, 0, 0)
+        .await
+        .unwrap();
     store
         .create_route(NewRoute {
             slug: "chat".into(),
@@ -1265,8 +1283,8 @@ async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
     assert!(requests[0].errors.is_empty());
-    // The first candidate was tried on both of its legs: its Responses leg
-    // cannot decode the chat body, its Chat leg answers reasoning only.
+    // Only a decoded reasoning-only reply opts in to this policy. The
+    // unsupported Responses leg returns 404 before the next candidate.
     let attempts = store.attempts(&requests[0].id).await.unwrap();
     assert_eq!(attempts.len(), 3);
     let reasoning: Vec<_> = attempts
@@ -1283,6 +1301,17 @@ async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
     assert_eq!(reasoning[0].status, "retry");
     assert_eq!(reasoning[0].output_tokens, 9);
     assert_eq!(attempts[2].status, "success");
+
+    // Both accepted results are billable at their own channel prices.
+    assert_eq!(
+        (requests[0].input_tokens, requests[0].output_tokens),
+        (8, 11)
+    );
+    assert_eq!(requests[0].cost_micros, 22 + 6);
+    assert_eq!(
+        store.key_panel_quota(1).await.unwrap()["token_limit_used"],
+        13 + 6
+    );
 
     // Off: the reasoning-only reply is delivered unchanged.
     store
@@ -1301,4 +1330,54 @@ async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
     let requests = store.requests().await.unwrap();
     assert_eq!(requests[0].status, "success");
     assert_eq!(store.attempts(&requests[0].id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn terminal_only_responses_output_never_posts_to_the_backup() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for (item, expected, finish) in [
+        (
+            json!({"type":"message","content":[{"type":"output_text","text":"snapshot answer"}]}),
+            "snapshot answer",
+            "stop",
+        ),
+        (
+            json!({"type":"function_call","call_id":"call_once","name":"weather","arguments":"{}"}),
+            "call_once",
+            "tool_calls",
+        ),
+    ] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let primary = serve(Router::new().route("/v1/responses", post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            let frame = json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":3,"output_tokens":1}}});
+            format!("data: {frame}\n\n")
+        }))).await;
+        let count = posts.clone();
+        let backup = serve(Router::new().fallback(post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            "data: {\"choices\":[{\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\n"
+        }))).await;
+        let (address, store, key, _directory) =
+            stream_gateway_with_backup(primary, ProviderProtocol::OpenAIResponsesOnly, backup)
+                .await;
+        let body = reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}))
+            .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(body.matches(expected).count(), 1, "{body}");
+        assert!(
+            body.contains(&format!("\"finish_reason\":\"{finish}\"")),
+            "{body}"
+        );
+        let row = &store.requests().await.unwrap()[0];
+        assert_eq!((row.input_tokens, row.output_tokens), (3, 1));
+        assert_eq!(store.attempts(&row.id).await.unwrap().len(), 1);
+    }
 }

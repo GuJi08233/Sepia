@@ -1,3 +1,5 @@
+pub(crate) mod submission;
+
 use crate::{
     KeyStore, ProviderProtocol, Store,
     plugin::HookError,
@@ -613,6 +615,18 @@ pub async fn relay(
     body: Value,
     response_state: Option<ResponseLifecycle>,
 ) -> Response {
+    relay_with_claim(state, headers, inbound, peer, body, response_state, None).await
+}
+
+pub(crate) async fn relay_with_claim(
+    state: AppState,
+    headers: HeaderMap,
+    inbound: InboundProtocol,
+    peer: std::net::IpAddr,
+    body: Value,
+    response_state: Option<ResponseLifecycle>,
+    claimed: Option<crate::lifecycle::RequestGuard>,
+) -> Response {
     // The recorded IP and the policy whitelist must agree, so both read this
     // one resolved value instead of the raw transport peer.
     let peer = crate::client_ip::client_ip(&headers, peer, state.trusted_proxy);
@@ -661,52 +675,34 @@ pub async fn relay(
         return error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
     let initial_model = path.map(|path| path.0).unwrap_or("").to_string();
-    let request_id = match if let Some(lifecycle) = &response_state {
-        state
-            .store
-            .begin_request_with_id(
-                &lifecycle.id,
-                client.id,
-                match inbound_protocol {
-                    Protocol::OpenAI => ProviderProtocol::OpenAI,
-                    Protocol::OpenAIResponses => ProviderProtocol::OpenAIResponses,
-                    Protocol::Anthropic => ProviderProtocol::Anthropic,
-                    Protocol::Gemini => ProviderProtocol::Gemini,
-                },
-                &initial_model,
-            )
-            .await
+    let request_id = response_state
+        .as_ref()
+        .map(|lifecycle| lifecycle.id.clone())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut guard = if let Some(claimed) = claimed {
+        claimed
     } else {
-        state
-            .store
-            .begin_request(
-                client.id,
-                match inbound_protocol {
-                    Protocol::OpenAI => ProviderProtocol::OpenAI,
-                    Protocol::OpenAIResponses => ProviderProtocol::OpenAIResponses,
-                    Protocol::Anthropic => ProviderProtocol::Anthropic,
-                    Protocol::Gemini => ProviderProtocol::Gemini,
-                },
-                &initial_model,
-            )
-            .await
-    } {
-        Ok(id) => id,
-        Err(cause) => {
-            // The request row backs quota settlement and the audit trail, so
-            // its loss is fatal — but surface the real database error.
-            eprintln!("begin_request failed: {cause}");
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "observability unavailable",
-            );
+        let operation = match inbound_protocol {
+            Protocol::OpenAI => ProviderProtocol::OpenAI,
+            Protocol::OpenAIResponses => ProviderProtocol::OpenAIResponses,
+            Protocol::Anthropic => ProviderProtocol::Anthropic,
+            Protocol::Gemini => ProviderProtocol::Gemini,
+        };
+        match submission::begin(
+            &state,
+            &headers,
+            &request_id,
+            client.id,
+            operation,
+            &initial_model,
+            (path, &body),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(response) => return *response,
         }
     };
-    let mut guard = crate::lifecycle::RequestGuard::pending(
-        state.store.clone(),
-        request_id.clone(),
-        state.events.clone(),
-    );
     let _ = state
         .store
         .set_request_client_ip(&request_id, &peer.to_string())
@@ -940,16 +936,13 @@ pub async fn relay(
     {
         eprintln!("set_request_route failed for {request_id}: {cause}");
     }
+    let output_estimate = i64::from(request.max_tokens.unwrap_or(1024));
     if let Err(message) = guard
-        .reserve(
-            client.id,
-            input_estimate,
-            i64::from(request.max_tokens.unwrap_or(1024)),
-        )
+        .reserve(client.id, input_estimate, output_estimate)
         .await
     {
         if crate::quota::is_quota_denial(&message) {
-            guard.reject("quota_denied").await;
+            guard.reject_quota().await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
         guard.reject("failed").await;
@@ -975,8 +968,8 @@ pub async fn relay(
         let attempts_before_round = attempts_used;
         let mut next_ready = None;
         // Only failures that could plausibly recover (transport errors, retryable
-        // statuses, body-decode errors) justify another round. A round of purely
-        // terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
+        // statuses, explicitly retryable empty replies) justify another round.
+        // Terminal outcomes (e.g. every endpoint unsupported: 404/405/501) must
         // end the request even in unlimited mode instead of looping forever.
         let mut retryable_failure = false;
         'candidates: for (candidate_index, (provider_id, model)) in candidates.iter().enumerate() {
@@ -1104,10 +1097,16 @@ pub async fn relay(
                             }
                         };
                         attempted_keys.push(key_id);
-                        let pricing = match state
-                            .store
-                            .reassign_quota_model(guard.reservation(), provider.id, model)
-                            .await
+                        let pricing = match async {
+                            guard
+                                .reserve(client.id, input_estimate, output_estimate)
+                                .await?;
+                            state
+                                .store
+                                .reassign_quota_model(guard.reservation(), provider.id, model)
+                                .await
+                        }
+                        .await
                         {
                             Ok(pricing) => pricing,
                             Err(message) => {
@@ -1290,7 +1289,7 @@ pub async fn relay(
                             )
                             .await;
                         let upstream = if provider.plugin_id.is_some() {
-                            crate::plugin::provider_fetch(
+                            crate::plugin::provider_fetch_with_guard(
                                 &state,
                                 &target,
                                 &secret,
@@ -1301,9 +1300,11 @@ pub async fn relay(
                                 &out_headers,
                                 Some(out_body),
                                 &selection,
+                                Some(&mut guard),
                             )
                             .await
                         } else {
+                            guard.mark_dispatched();
                             crate::relay::call_with_overrides(
                                 &selection.client,
                                 &target,
@@ -1368,9 +1369,36 @@ pub async fn relay(
                                 }
                             }
                         }
+                        let accepted = |status| submission::Accepted {
+                            id: &request_id,
+                            status,
+                            stored_for: response_context
+                                .as_ref()
+                                .filter(|context| context.store || context.background)
+                                .and(response_state.as_ref())
+                                .map(|s| s.client_key),
+                            provider_id: provider.id,
+                            key_id,
+                            route_id: route.id,
+                            model,
+                            endpoint,
+                            started: attempt_started,
+                            pricing,
+                        };
                         let response = match upstream {
                             Ok(response) => response,
                             Err(error) => {
+                                if let Some(status) = error.accepted_post {
+                                    return accepted(status)
+                                        .fail(
+                                            &state,
+                                            &mut guard,
+                                            "plugin_fetch",
+                                            "provider plugin failed after submission",
+                                            None,
+                                        )
+                                        .await;
+                                }
                                 retryable_failure = true;
                                 state.routing_stats.record(
                                     route.id,
@@ -1529,15 +1557,35 @@ pub async fn relay(
                             }
                             continue 'addresses;
                         }
+                        // Every outbound leg here is a POST. After success headers,
+                        // changing the key, address, protocol or candidate can repeat
+                        // billable work even if the body could not be read.
+                        let accepted = accepted(response.status());
+                        let ordinary = provider.plugin_id.is_none()
+                            && accepted.stored_for.is_none()
+                            && !guard.claimed
+                            && persistent.is_none();
+                        // Only decoded empty replies opt into #31. An explicit
+                        // Gemini signature rejection permits same-round fallback,
+                        // but never starts a new round of POSTs.
+                        let retry_empty = ordinary
+                            && snapshot.retry_empty_stream
+                            && *protocol != Protocol::Gemini;
+                        let signature_fallback = |message: &str| {
+                            ordinary && !crate::relay::retryable_decode_error(*protocol, message)
+                        };
                         if request.stream {
                             let feed = async {
+                                let meter = guard.stream_meter(pricing);
                                 let mut feed = if fake_stream {
-                                    crate::relay::anthropic_replay(response, &state, model).await?
+                                    crate::relay::anthropic_replay(response, &state, model, meter)
+                                        .await?
                                 } else {
                                     crate::relay::upstream_events(
                                         response,
                                         *protocol,
                                         snapshot.stream_idle_timeout_seconds,
+                                        meter,
                                     )
                                 };
                                 if snapshot.normalize_text_tool_calls && !request.tools.is_empty() {
@@ -1548,16 +1596,13 @@ pub async fn relay(
                                         request.tool_choice,
                                     );
                                 }
-                                crate::relay::admit_stream(
-                                    feed,
-                                    snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
-                                )
-                                .await
-                                .map_err(StreamPreparationError::Other)
+                                crate::relay::admit_stream(feed, retry_empty)
+                                    .await
+                                    .map_err(StreamPreparationError::Other)
                             }
                             .await;
                             let feed = match feed {
-                                Ok(feed) => feed,
+                                Ok(Some(feed)) => feed,
                                 Err(StreamPreparationError::SubscriptionsUnavailable(
                                     event,
                                     usage,
@@ -1572,9 +1617,24 @@ pub async fn relay(
                                     .await;
                                 }
                                 Err(StreamPreparationError::Other(message)) => {
-                                    let retry =
-                                        crate::relay::retryable_decode_error(*protocol, &message);
-                                    retryable_failure |= retry;
+                                    // Fake-stream failures can contain plugin output.
+                                    let reason = if fake_stream {
+                                        "upstream replay failed"
+                                    } else {
+                                        &message
+                                    };
+                                    if !signature_fallback(reason) || guard.stream_usage().is_some()
+                                    {
+                                        return accepted
+                                            .fail(
+                                                &state,
+                                                &mut guard,
+                                                "stream_admission",
+                                                reason,
+                                                None,
+                                            )
+                                            .await;
+                                    }
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,
@@ -1589,10 +1649,58 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: Some(key_id),
                                             model,
-                                            status: if retry { "retry" } else { "failed" },
-                                            error: Some(&format!("{message} ({endpoint})")),
+                                            status: "failed",
+                                            error: Some(&format!("{reason} ({endpoint})")),
                                             input_tokens: 0,
                                             output_tokens: 0,
+                                            latency_ms: attempt_started.elapsed().as_millis()
+                                                as i64,
+                                        },
+                                    )
+                                    .await;
+                                    if !last_leg {
+                                        continue 'legs;
+                                    }
+                                    continue 'addresses;
+                                }
+                                Ok(None) => {
+                                    let (input, output, cost) =
+                                        guard.stream_usage().unwrap_or_default();
+                                    if guard
+                                        .settle_empty_attempt(input, output, cost)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return accepted
+                                            .fail(
+                                                &state,
+                                                &mut guard,
+                                                "settlement",
+                                                "empty stream settlement failed",
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    let message = "upstream stream ended without text, reasoning or tool calls";
+                                    retryable_failure = true;
+                                    state.routing_stats.record(
+                                        route.id,
+                                        provider.id,
+                                        model,
+                                        false,
+                                        first_byte_ms,
+                                    );
+                                    record_attempt(
+                                        &state,
+                                        crate::observability::NewAttempt {
+                                            request_id: &request_id,
+                                            provider_id: Some(provider.id),
+                                            provider_key_id: Some(key_id),
+                                            model,
+                                            status: "retry",
+                                            error: Some(&format!("{message} ({endpoint})")),
+                                            input_tokens: input,
+                                            output_tokens: output,
                                             latency_ms: attempt_started.elapsed().as_millis()
                                                 as i64,
                                         },
@@ -1679,95 +1787,84 @@ pub async fn relay(
                             );
                             return with_privacy_warning(stream, privacy_warning.as_deref());
                         }
+                        // Dispatch already retains the claim. Leave cancellation
+                        // possible while reading the body or polling the job.
+                        let read_stage = if poll_headers.is_some() {
+                            "background_poll"
+                        } else {
+                            "body"
+                        };
                         let result = match (persistent, poll_headers) {
-                            (Some(_), Some(headers)) => Ok(crate::relay::poll_persistent_response(
-                                &selection.client,
-                                &target,
-                                &secret,
-                                headers,
-                                response,
-                                std::time::Duration::from_secs(snapshot.first_byte_timeout_seconds),
-                            )
-                            .await),
+                            (Some(_), Some(headers)) => {
+                                crate::relay::poll_persistent_response(
+                                    &selection.client,
+                                    &target,
+                                    &secret,
+                                    headers,
+                                    response,
+                                    std::time::Duration::from_secs(
+                                        snapshot.first_byte_timeout_seconds,
+                                    ),
+                                )
+                                .await
+                            }
                             (Some(_), None) => crate::relay::read_persistent_json(response).await,
                             (None, _) => response.json().await.map_err(|_| "invalid upstream JSON"),
                         };
                         let value = match result {
                             Ok(value) => value,
                             Err(message) => {
-                                retryable_failure = true;
-                                state.routing_stats.record(
-                                    route.id,
-                                    provider.id,
-                                    model,
-                                    false,
-                                    first_byte_ms,
-                                );
-                                record_attempt(
-                                    &state,
-                                    crate::observability::NewAttempt {
-                                        request_id: &request_id,
-                                        provider_id: Some(provider.id),
-                                        provider_key_id: Some(key_id),
-                                        model,
-                                        status: "retry",
-                                        error: Some(&format!("{message} ({endpoint})")),
-                                        input_tokens: 0,
-                                        output_tokens: 0,
-                                        latency_ms: attempt_started.elapsed().as_millis() as i64,
-                                    },
-                                )
-                                .await;
-                                if !last_leg {
-                                    continue 'legs;
-                                }
-                                if !last_address {
-                                    continue 'addresses;
-                                }
-                                continue 'candidates;
+                                return accepted
+                                    .fail(&state, &mut guard, read_stage, message, None)
+                                    .await;
                             }
                         };
-                        let value =
+                        let decode = |value| {
+                            if persistent.is_some() {
+                                crate::protocol::decode_persistent_response(value)
+                            } else {
+                                decode_response(*protocol, value)
+                            }
+                        };
+                        let rewritten =
                             match crate::plugin::rewrite_response(&state, model, &value).await {
-                                Ok(value) => value,
+                                Ok(rewritten) => rewritten,
                                 Err(HookError::SubscriptionsUnavailable(event)) => {
-                                    let decoded = if persistent.is_some() {
-                                        crate::protocol::decode_persistent_response(value)
-                                    } else {
-                                        decode_response(*protocol, value)
-                                    };
                                     return fail_admitted_subscription(
                                         &guard,
                                         &request_id,
                                         event,
                                         pricing,
-                                        decoded.ok().map(ResponseUsage::from),
+                                        decode(value).ok().map(ResponseUsage::from),
                                     )
                                     .await;
                                 }
-                                Err(HookError::Execution(message)) => {
-                                    state.routing_stats.record(
-                                        route.id,
-                                        provider.id,
-                                        model,
-                                        false,
-                                        first_byte_ms,
-                                    );
-                                    let _ = guard.complete("failed", 0, 0, None).await;
-                                    return error(StatusCode::BAD_GATEWAY, message);
+                                Err(HookError::Execution(_)) => {
+                                    return accepted
+                                        .fail(
+                                            &state,
+                                            &mut guard,
+                                            "rewrite",
+                                            "response rewrite failed",
+                                            decode(value).ok(),
+                                        )
+                                        .await;
                                 }
                             };
-                        let decoded = if persistent.is_some() {
-                            crate::protocol::decode_persistent_response(value)
-                        } else {
-                            decode_response(*protocol, value)
-                        };
-                        let mut decoded: ChatResponse = match decoded {
+                        let mut decoded = match decode(rewritten) {
                             Ok(response) => response,
                             Err(message) => {
-                                let retry =
-                                    crate::relay::retryable_decode_error(*protocol, &message);
-                                retryable_failure |= retry;
+                                if !signature_fallback(&message) {
+                                    return accepted
+                                        .fail(
+                                            &state,
+                                            &mut guard,
+                                            "decode",
+                                            &message,
+                                            decode(value).ok(),
+                                        )
+                                        .await;
+                                }
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1782,7 +1879,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
-                                        status: if retry { "retry" } else { "failed" },
+                                        status: "failed",
                                         error: Some(&format!(
                                             "invalid upstream response ({endpoint}): {message}"
                                         )),
@@ -1801,12 +1898,19 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
+                        drop(value);
                         if snapshot.normalize_text_tool_calls && persistent.is_none() {
                             crate::relay::normalize_text_response(&mut decoded, &request);
                         }
                         // The reply is restored on the shared model, before any
                         // protocol encoder quotes it for the client.
                         crate::privacy::restore_response(&mut decoded, &redactions);
+                        let cost = pricing.charge(
+                            decoded.input_tokens,
+                            decoded.output_tokens,
+                            decoded.cached_tokens,
+                            decoded.cache_write_tokens,
+                        );
                         // Reasoning with nothing the client can use — no text,
                         // tool call or other content — is retryable under the
                         // same `retry_empty_stream` switch as the streaming
@@ -1814,8 +1918,7 @@ pub async fn relay(
                         // content filter, a tool call) is never retried, and
                         // neither is a reply that carries no reasoning at all:
                         // an upstream may legitimately answer with nothing.
-                        if snapshot.retry_empty_stream
-                            && *protocol != Protocol::Gemini
+                        if retry_empty
                             && decoded.native_responses_output.is_none()
                             && decoded.finish_reason == crate::protocol::FinishReason::Stop
                             && decoded.text.trim().is_empty()
@@ -1835,6 +1938,25 @@ pub async fn relay(
                                 )
                             })
                         {
+                            if guard
+                                .settle_empty_attempt(
+                                    decoded.input_tokens,
+                                    decoded.output_tokens,
+                                    cost,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                return accepted
+                                    .fail(
+                                        &state,
+                                        &mut guard,
+                                        "settlement",
+                                        "reasoning settlement failed",
+                                        Some(decoded),
+                                    )
+                                    .await;
+                            }
                             retryable_failure = true;
                             state.routing_stats.record(
                                 route.id,
@@ -1887,6 +2009,10 @@ pub async fn relay(
                             model,
                             upstream_succeeded,
                         );
+                        let input_tokens = decoded.input_tokens;
+                        let output_tokens = decoded.output_tokens;
+                        // Keep measured usage if cancellation wins before publication.
+                        guard.stage_received("cancelled", input_tokens, output_tokens, cost);
                         let _ = state
                             .store
                             .set_request_details(
@@ -1897,14 +2023,6 @@ pub async fn relay(
                                 decoded.reasoning_tokens,
                             )
                             .await;
-                        let cost = pricing.charge(
-                            decoded.input_tokens,
-                            decoded.output_tokens,
-                            decoded.cached_tokens,
-                            decoded.cache_write_tokens,
-                        );
-                        let input_tokens = decoded.input_tokens;
-                        let output_tokens = decoded.output_tokens;
                         let mut decoded = Some(decoded);
                         // A Responses transaction must decide completion versus
                         // cancellation before accounting and terminal observers.
@@ -1917,9 +2035,9 @@ pub async fn relay(
                                         ..decoded.take().unwrap()
                                     },
                                     response_context.as_ref(),
-                                    response_state.as_ref().map(|lifecycle| {
-                                        (lifecycle.client_key, lifecycle.id.clone())
-                                    }),
+                                    response_state
+                                        .as_ref()
+                                        .map(|lifecycle| (lifecycle.client_key, &mut guard)),
                                     &state,
                                 )
                                 .await,
@@ -1933,6 +2051,7 @@ pub async fn relay(
                             _ if !upstream_succeeded => "failed",
                             _ => "success",
                         };
+                        guard.stage_received(status, input_tokens, output_tokens, cost);
                         record_attempt(
                             &state,
                             crate::observability::NewAttempt {
@@ -1955,16 +2074,17 @@ pub async fn relay(
                         )
                         .await;
                         if guard
-                            .complete(status, input_tokens, output_tokens, cost)
+                            .complete_received(status, input_tokens, output_tokens, cost)
                             .await
                             .is_err()
                         {
-                            return error(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "request settlement unavailable",
-                            );
+                            eprintln!("settlement pending for {request_id}");
+                            return accepted.uncertain(&state, "settlement").await;
                         }
                         if let Some(response) = rendered {
+                            if response.status().is_server_error() {
+                                return accepted.uncertain(&state, "response_storage").await;
+                            }
                             return with_privacy_warning(response, privacy_warning.as_deref());
                         }
                         return with_privacy_warning(
@@ -1975,9 +2095,7 @@ pub async fn relay(
                                     ..decoded.unwrap()
                                 },
                                 response_context.as_ref(),
-                                response_state
-                                    .as_ref()
-                                    .map(|lifecycle| (lifecycle.client_key, lifecycle.id.clone())),
+                                None,
                                 &state,
                             )
                             .await,
@@ -2021,7 +2139,7 @@ pub async fn relay(
         }
     }
     if let Some(message) = quota_error {
-        let _ = guard.complete("quota_denied", 0, 0, None).await;
+        guard.reject_quota().await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
     if let Some(remaining) = budget_stopped {
