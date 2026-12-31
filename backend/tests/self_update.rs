@@ -231,6 +231,115 @@ fn stage_fixture(directory: &std::path::Path, version: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_launchers_leave_the_listener_to_the_staged_release() {
+    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The staged shell execs this test as a tiny version server after the
+    // competing launcher has tried to start in the claim-to-bind window.
+    if let Ok(version) = std::env::var("SEPIA_TEST_SERVE_VERSION") {
+        let data = std::path::PathBuf::from(std::env::var_os("SEPIA_DATA_DIR").unwrap());
+        let _owner = self_update::lock_gateway(&data).unwrap();
+        let listener = TcpListener::bind(std::env::var("SEPIA_LISTEN").unwrap())
+            .await
+            .unwrap();
+        std::fs::write(
+            data.join("listening"),
+            listener.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(version.as_bytes()).await.unwrap();
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path();
+    let version = newer_version();
+    stage_fixture(data, &version);
+    let binary = staged_binary_path(data, &version);
+    // Run the successor from inside the claimed package, like a real update.
+    let fixture = binary.with_file_name("fixture");
+    let executable = std::env::current_exe().unwrap();
+    std::fs::hard_link(&executable, &fixture)
+        .or_else(|_| std::fs::copy(&executable, &fixture).map(drop))
+        .unwrap();
+    std::fs::write(
+        &binary,
+        br#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "$RELEASE"; exit 0; fi
+: > "$SEPIA_DATA_DIR/claimed"
+read -r proceed || exit 1
+export SEPIA_TEST_SERVE_VERSION="$RELEASE"
+exec "$FIXTURE" --exact concurrent_launchers_leave_the_listener_to_the_staged_release
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The successor must adopt the lock for SEPIA_DATA_DIR even when launched elsewhere.
+    let working_directory = tempfile::tempdir().unwrap();
+    let launch = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_sepia-gateway"));
+        command
+            .current_dir(working_directory.path())
+            .env_clear()
+            .env("SEPIA_DATA_DIR", data)
+            .env("SEPIA_LISTEN", "127.0.0.1:0")
+            .env("FIXTURE", &fixture)
+            .env("RELEASE", &version)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut first = launch().spawn().unwrap();
+        while !data.join("claimed").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(read_marker(data).is_none());
+        // A PID in the other launcher's namespace provides no protection.
+        // Probe the actual OS lock across exec and again after adoption.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(updates_directory(data).join(".gateway.lock"))
+            .unwrap();
+        assert!(probe.try_lock().is_err());
+        let second = launch().output().await.unwrap();
+        assert!(!second.status.success());
+        assert!(String::from_utf8_lossy(&second.stderr).contains("another gateway is starting"));
+        assert!(binary.is_file());
+        assert!(!data.join("sepia.db").exists());
+        first
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"go\n")
+            .await
+            .unwrap();
+        let address = loop {
+            if let Ok(address) = std::fs::read_to_string(data.join("listening"))
+                && !address.is_empty()
+            {
+                break address;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(probe.try_lock().is_err());
+        assert!(binary.is_file());
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut served = String::new();
+        stream.read_to_string(&mut served).await.unwrap();
+        assert_eq!(served, version);
+        assert!(first.wait().await.unwrap().success());
+        probe.try_lock().unwrap();
+    })
+    .await
+    .expect("both launchers should finish");
+}
+
 #[tokio::test]
 async fn version_is_public_and_update_requires_a_session() {
     let directory = tempfile::tempdir().unwrap();

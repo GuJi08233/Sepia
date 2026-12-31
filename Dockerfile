@@ -13,7 +13,7 @@ RUN --mount=type=cache,id=sepia-vite-${TARGETPLATFORM},target=/build/frontend/no
 # native archive remains loadable on Debian 11/12 and Ubuntu 20.04+ hosts.
 FROM rust:bullseye AS backend
 WORKDIR /build
-COPY backend/Cargo.toml backend/Cargo.lock backend/
+COPY backend/Cargo.toml backend/Cargo.lock backend/build.rs backend/
 COPY backend/migrations/ backend/migrations/
 COPY backend/src/ backend/src/
 ARG TARGETPLATFORM

@@ -13,7 +13,7 @@ import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { ApiError, api, mapPluginPreview, type ApiPluginPreview } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
-import { nextInstallPoll, type InstallJob } from '../plugin-install'
+import { installFailureKind, nextInstallPoll, type InstallJob } from '../plugin-install'
 import { createTaskStatusReader } from '../task-status'
 import { pluginRpcPath } from '../plugin-rpc'
 import { createPluginEditors, type PluginEditor } from '../plugin-editor'
@@ -42,6 +42,10 @@ function parseInstallJob(raw: unknown): InstallJob | null {
     pluginId: typeof job.plugin_id === 'string' ? job.plugin_id : '',
     startedAt: typeof job.started_at === 'string' ? job.started_at : '',
     phase: job.phase,
+    version: typeof job.version === 'string' ? job.version : '',
+    fromVersion: typeof job.from_version === 'string' ? job.from_version : '',
+    committed: typeof job.committed === 'boolean' ? job.committed : undefined,
+    failedPhase: typeof job.failed_phase === 'string' ? job.failed_phase : '',
     error: typeof job.error === 'string' ? job.error : '',
   }
 }
@@ -359,10 +363,18 @@ export function PluginsView() {
         return
       }
       if (job?.phase === 'failed') {
-        // An accepted upgrade can still fail if the installed state changes during validation.
-        const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
-        if (current) await requireNewPreview(message)
-        else setInstallFailure(message)
+        const kind = installFailureKind(job)
+        const failed = t('pluginInstallFailed', { message: job.error })
+        if (kind === 'reload') {
+          setInstallFailure(t('pluginInstallReloadFailed', { version: job.version ?? '', message: job.error }))
+        } else if (kind === 'unknown') {
+          setInstallFailure(`${failed} ${t('pluginInstallStatusUnknown')}`)
+        } else if (kind === 'unchanged' && current) {
+          await requireNewPreview(`${failed} ${t('pluginInstallPreviousKept')}`)
+        } else {
+          setInstallFailure(kind === 'unchanged' ? `${failed} ${t('pluginInstallPreviousKept')}` : failed)
+        }
+        if (kind === 'reload' || kind === 'unknown') await refresh(undefined, ['plugins'])
         return
       }
       let message: TranslationKey = current ? 'pluginUpgraded' : 'pluginInstalled'

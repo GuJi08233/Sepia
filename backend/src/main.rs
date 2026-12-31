@@ -28,6 +28,7 @@ async fn main() -> Result<(), String> {
     }
     db_settings::create_data_directory(&directory).map_err(|_| "data directory is unavailable")?;
     await_handoff_parent();
+    let gateway_lock = sepia_gateway::self_update::lock_gateway(&directory)?;
     let mut transition = db_settings::read_transition(&directory)?;
     if transition
         .as_ref()
@@ -47,31 +48,15 @@ async fn main() -> Result<(), String> {
     });
     let frontend = frontend_directory()?;
     if !switching
-        && let Some((binary, assets)) = sepia_gateway::self_update::handoff_target(&directory)
+        && let Some((binary, assets)) =
+            sepia_gateway::self_update::startup_handoff(&directory).await?
     {
-        let expected = sepia_gateway::self_update::read_marker(&directory)
-            .map(|marker| marker.version)
-            .unwrap_or_default();
-        match sepia_gateway::self_update::validate_staged_binary(
-            &binary, &assets, &directory, &expected,
-        )
-        .await
-        {
-            Ok(()) => {
-                match sepia_gateway::self_update::restart_process(&binary, &assets, &directory) {
-                    Ok(()) => return Ok(()),
-                    Err(message) => {
-                        eprintln!("staged update handoff failed: {message}");
-                        sepia_gateway::self_update::discard_staged_update(&directory);
-                        return Err(message);
-                    }
-                }
-            }
-            Err(message) => {
-                eprintln!("staged update rejected: {message}");
-                sepia_gateway::self_update::discard_staged_update(&directory);
-            }
-        }
+        return sepia_gateway::self_update::restart_update(
+            &binary,
+            &assets,
+            &directory,
+            &gateway_lock,
+        );
     }
     if let Some(record) = transition.as_mut() {
         db_settings::apply_startup_rollback(&directory, record)?;
@@ -127,12 +112,16 @@ async fn main() -> Result<(), String> {
             );
         }
     }
+    if !switching {
+        sepia_gateway::self_update::confirm_startup(&directory);
+    }
     let Startup {
         listener,
-        state,
+        mut state,
         _database_guard,
         _epoch_ticker,
     } = startup;
+    state.self_update.hold_gateway_lock(gateway_lock);
     start_background(&state);
     println!(
         "Sepia gateway listening on http://{}",
@@ -574,48 +563,13 @@ fn wait_for_process_exit(pid: u32, limit: std::time::Duration) {
         return;
     }
     let deadline = std::time::Instant::now() + limit;
-    while process_running(pid) && std::time::Instant::now() < deadline {
+    while sepia_gateway::self_update::process_running(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
 #[cfg(not(windows))]
 fn wait_for_process_exit(_pid: u32, _limit: std::time::Duration) {}
-
-#[cfg(windows)]
-fn process_running(pid: u32) -> bool {
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 0x102;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut core::ffi::c_void;
-        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
-        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
-    }
-
-    // SAFETY: `pid` is the PID of the process that spawned us; the handle is
-    // closed before returning and never reused.
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        // Gone, or not ours to open: either way it cannot hold the port.
-        return false;
-    }
-    let status = unsafe { WaitForSingleObject(handle, 0) };
-    // SAFETY: `handle` came from OpenProcess and is not used afterwards.
-    unsafe { CloseHandle(handle) };
-    match status {
-        WAIT_OBJECT_0 => false,
-        WAIT_TIMEOUT => true,
-        // WAIT_FAILED and anything unexpected must not hang startup.
-        _ => false,
-    }
-}
 
 /// Identity + credential-presence snapshot of a pool's entries: the sweep
 /// publishes SSE only when a refresh actually changed the set (including

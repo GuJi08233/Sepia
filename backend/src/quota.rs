@@ -211,6 +211,22 @@ async fn estimate_model_cost(
         .estimate(input_tokens, output_tokens)
 }
 
+/// An open reservation must already have a bucket to restore from.
+async fn rebuild_quota_total(
+    tx: &mut crate::database::DatabaseTransaction<'_>,
+    key_id: i64,
+) -> Result<bool, String> {
+    let restored = sqlx::query(
+        "INSERT INTO quota_token_totals (client_key_id, tokens) \
+         SELECT client_key_id, SUM(tokens) FROM quota_usage WHERE client_key_id = ? GROUP BY client_key_id",
+    )
+    .bind(key_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(restored.rows_affected() == 1)
+}
+
 impl Store {
     /// Only called during startup, before this process accepts requests. All
     /// durable reservations then belong to guards lost with the old process,
@@ -309,6 +325,30 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         let row = sqlx::query("SELECT token_limit, max_amount_micros, rpm, tpm FROM client_keys WHERE id = ? AND enabled = 1").bind(key_id).fetch_one(&mut tx).await.map_err(|e| e.to_string())?;
+        // Check before inserting a new bucket: its trigger would otherwise
+        // recreate a lost total at zero and hide all earlier usage.
+        let used = match sqlx::query_scalar::<_, i64>(
+            "SELECT tokens FROM quota_token_totals WHERE client_key_id = ?",
+        )
+        .bind(key_id)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            Some(total) => total,
+            None => {
+                if sqlx::query("SELECT 1 FROM quota_usage WHERE client_key_id = ? LIMIT 1")
+                    .bind(key_id)
+                    .fetch_optional(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    return Err("quota token total missing".into());
+                }
+                0
+            }
+        };
         let period = now.format("%Y%m%d%H%M").to_string();
         sqlx::query(
             "INSERT INTO quota_usage (client_key_id, period) VALUES (?, ?) ON CONFLICT DO NOTHING",
@@ -330,13 +370,6 @@ impl Store {
         let minute_tokens: i64 = usage.get("tokens");
         let rpm: i64 = row.get("rpm");
         let tpm: i64 = row.get("tpm");
-        let used: i64 =
-            sqlx::query("SELECT COALESCE(SUM(tokens), 0) FROM quota_usage WHERE client_key_id = ?")
-                .bind(key_id)
-                .fetch_one(&mut tx)
-                .await
-                .map_err(|e| e.to_string())?
-                .get(0);
         if requests.checked_add(1).is_none()
             || rpm > 0 && requests >= rpm
             || minute_tokens.checked_add(tokens).is_none()
@@ -510,7 +543,8 @@ impl Store {
         // key clears its open reservations, and the guard verifies the key
         // is actually gone before accepting an unquota'd settlement.
         let Some(row) = sqlx::query(
-            "SELECT client_key_id, model, token_estimate, amount_micros, created_at FROM quota_reservations WHERE id = ?",
+            "SELECT r.client_key_id, r.model, r.token_estimate, r.amount_micros, r.created_at, t.tokens AS total_tokens \
+             FROM quota_reservations r LEFT JOIN quota_token_totals t ON t.client_key_id = r.client_key_id WHERE r.id = ?",
         )
         .bind(reservation)
         .fetch_optional(&mut *tx)
@@ -520,6 +554,14 @@ impl Store {
             return Ok(false);
         };
         let key_id: i64 = row.get("client_key_id");
+        // A refund (including startup recovery) can be the first write after
+        // a lost total. Restore all buckets under the same write lock before
+        // the update trigger applies the reservation's delta.
+        if row.get::<Option<i64>, _>("total_tokens").is_none()
+            && !rebuild_quota_total(tx, key_id).await?
+        {
+            return Err("quota token total missing".into());
+        }
         let reserved: i64 = row.get("token_estimate");
         let period = chrono::DateTime::parse_from_rfc3339(&row.get::<String, _>("created_at"))
             .map_err(|e| e.to_string())?
@@ -653,6 +695,82 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quota_total_tracks_history_refunds_and_the_last_concurrent_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("totals.db"))
+            .await
+            .unwrap();
+        let key = store
+            .create_client_key(crate::UpsertClientKey {
+                name: "history".into(),
+                models: vec!["*".into()],
+                token_limit: 10,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO quota_usage (client_key_id, period, tokens) VALUES (?, '202001010000', 7)",
+        )
+        .bind(key.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        let (a, b) = tokio::join!(
+            store.reserve_quota(key.id, "m", 3),
+            store.reserve_quota(key.id, "m", 3)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let reservation = a.or(b).unwrap();
+        sqlx::query("DELETE FROM quota_token_totals WHERE client_key_id = ?")
+            .bind(key.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.settle_quota(&reservation, 1).await.unwrap());
+        assert!(!store.settle_quota(&reservation, 0).await.unwrap());
+        let orphan = store.reserve_quota(key.id, "m", 2).await.unwrap();
+        sqlx::query("DELETE FROM quota_token_totals WHERE client_key_id = ?")
+            .bind(key.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.recover_orphaned_quota().await.unwrap();
+        assert!(!store.settle_quota(&orphan, 0).await.unwrap());
+        assert_eq!(
+            store.reserve_quota(key.id, "m", 3).await.unwrap_err(),
+            "quota exceeded"
+        );
+        let next = store.reserve_quota(key.id, "m", 2).await.unwrap();
+        assert!(store.settle_quota(&next, 3).await.unwrap());
+        let (total, buckets): (i64, i64) = sqlx::query_as(
+            "SELECT tokens, (SELECT SUM(tokens) FROM quota_usage WHERE client_key_id = ?) FROM quota_token_totals WHERE client_key_id = ?",
+        )
+        .bind(key.id)
+        .bind(key.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!((total, buckets), (11, 11));
+        assert!(store.reserve_quota(key.id, "m", 1).await.is_err());
+
+        sqlx::query("DELETE FROM quota_token_totals WHERE client_key_id = ?")
+            .bind(key.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let later = Utc::now() + chrono::Duration::days(1);
+        let result = store
+            .reserve_quota_at(key.id, Some("m"), 1, 0, later, Uuid::new_v4().to_string())
+            .await;
+        assert_eq!(result.unwrap_err(), "quota token total missing");
+    }
 
     #[tokio::test]
     async fn admitted_pricing_follows_channel_reassignment_and_survives_catalog_deletion() {

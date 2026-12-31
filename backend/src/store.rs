@@ -413,38 +413,30 @@ async fn migrate(
 ) -> Result<(), String> {
     use sqlx::migrate::Migrate;
 
-    /// Every applied migration as `(version, execution time in nanoseconds)`.
-    /// The table is created first, as the migrator itself does, so a database
-    /// without it yet reads as nothing applied.
-    async fn applied(pool: &crate::database::DatabasePool) -> Result<Vec<(i64, i64)>, String> {
-        let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
-        connection
-            .ensure_migrations_table()
-            .await
-            .map_err(|e| e.to_string())?;
-        let rows = sqlx::query("SELECT version, execution_time FROM _sqlx_migrations")
-            .fetch_all(pool.raw())
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(rows
-            .iter()
-            .map(|row| {
-                let version: i64 = row.get("version");
-                let nanoseconds: i64 = row.get("execution_time");
-                (version, nanoseconds)
-            })
-            .collect())
+    let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
+    let kind = pool.kind();
+    // Serialize inspection and repair with SQLx, including concurrent direct
+    // connects. Do not let SQLx create even its bookkeeping table until the
+    // pending migration's grants have been checked.
+    if kind == crate::database::DatabaseKind::MySql {
+        connection.lock().await.map_err(|e| e.to_string())?;
     }
-
-    let before = applied(pool).await?;
+    let tables = crate::db_settings::fetch_tables(&mut connection, kind).await?;
+    let history = crate::db_settings::migration_history(&mut connection, kind, &tables).await?;
+    history
+        .check_quota_privileges(&mut connection, kind)
+        .await?;
+    if let Some(version) = history.interrupted_quota {
+        resume_mysql_quota_migration(&mut connection, migrations, version).await?;
+    }
+    if kind == crate::database::DatabaseKind::MySql {
+        connection.unlock().await.map_err(|e| e.to_string())?;
+    }
+    let before = history.applied;
     let pending: Vec<(i64, String)> = migrations
         .iter()
         .filter(|migration| !migration.migration_type.is_down_migration())
-        .filter(|migration| {
-            !before
-                .iter()
-                .any(|(version, _)| *version == migration.version)
-        })
+        .filter(|migration| !before.contains(&migration.version))
         .map(|migration| (migration.version, migration.description.to_string()))
         .collect();
     if !pending.is_empty() {
@@ -457,13 +449,17 @@ async fn migrate(
         }
     }
     migrations
-        .run(pool.raw())
+        .run_direct(&mut *connection)
         .await
         .map_err(|e| e.to_string())?;
-    if before.is_empty() {
+    if before.is_empty() || pending.is_empty() {
         return Ok(());
     }
-    let after = applied(pool).await?;
+    let after: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT version, execution_time FROM _sqlx_migrations")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(|e| e.to_string())?;
     for (version, description) in pending {
         match after.iter().find(|(done, _)| *done == version) {
             Some((_, nanoseconds)) => println!(
@@ -473,6 +469,134 @@ async fn migrate(
             None => println!("database migration {version} ({description}) applied"),
         }
     }
+    Ok(())
+}
+
+/// Called under SQLx's migration lock only for a checksum-verified, dirty
+/// MySQL quota migration. Leave the failed record in place until retry succeeds.
+async fn resume_mysql_quota_migration(
+    connection: &mut sqlx::AnyConnection,
+    migrations: &sqlx::migrate::Migrator,
+    version: i64,
+) -> Result<(), String> {
+    use crate::db_settings::{QUOTA_RESTORE_MIGRATION, QUOTA_TRIGGER_MIGRATION};
+    use sqlx::Executor;
+
+    let migration = migrations
+        .iter()
+        .find(|m| m.version == version)
+        .ok_or("missing quota migration")?;
+    // The checksum-pinned 0020 separates statements with blank lines
+    // (the UPDATE trigger itself contains semicolons). Validate the entire
+    // set before running any DDL. Never drop an existing trigger.
+    let sql = migration.sql.replace("\r\n", "\n");
+    let statements: Vec<_> = sql.trim().split("\n\n").collect();
+    let (table, triggers, backfill) = match (version, statements.as_slice()) {
+        (QUOTA_TRIGGER_MIGRATION, [table, insert, update, delete, backfill]) => (
+            Some(*table),
+            vec![
+                ("insert", "AFTER", "INSERT", *insert),
+                ("update", "AFTER", "UPDATE", *update),
+                ("delete", "AFTER", "DELETE", *delete),
+            ],
+            *backfill,
+        ),
+        (QUOTA_RESTORE_MIGRATION, [restore]) => {
+            (None, vec![("restore", "BEFORE", "INSERT", *restore)], "")
+        }
+        _ => return Err("unexpected quota migration layout".into()),
+    };
+    // The triggers insert by position. The only duplicate key that may
+    // redirect an upsert is a single-column unique key on client_key_id.
+    let existing = sqlx::query_scalar::<_, i64>(
+        "SELECT CASE WHEN t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB'
+           AND (SELECT COUNT(*) = 2 AND SUM(
+                    DATA_TYPE = 'bigint' AND COLUMN_TYPE NOT LIKE '%unsigned%'
+                    AND IS_NULLABLE = 'NO' AND EXTRA = ''
+                    AND ((ORDINAL_POSITION = 1 AND COLUMN_NAME = 'client_key_id')
+                      OR (ORDINAL_POSITION = 2 AND COLUMN_NAME = 'tokens'))) = 2
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = t.TABLE_SCHEMA AND TABLE_NAME = t.TABLE_NAME)
+           AND (SELECT COUNT(*) = 1 AND MAX(COLUMN_NAME) = 'client_key_id'
+                FROM information_schema.STATISTICS
+                WHERE TABLE_SCHEMA = t.TABLE_SCHEMA AND TABLE_NAME = t.TABLE_NAME AND NON_UNIQUE = 0)
+           AND (SELECT COUNT(*) = 1 AND MAX(
+                    k.COLUMN_NAME = 'client_key_id' AND k.REFERENCED_TABLE_SCHEMA = DATABASE()
+                    AND k.REFERENCED_TABLE_NAME = 'client_keys' AND k.REFERENCED_COLUMN_NAME = 'id'
+                    AND r.DELETE_RULE = 'CASCADE')
+                FROM information_schema.KEY_COLUMN_USAGE k
+                JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+                  ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+                 AND r.TABLE_NAME = k.TABLE_NAME
+                WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME
+                  AND k.REFERENCED_TABLE_NAME IS NOT NULL)
+           THEN 1 ELSE 0 END
+         FROM information_schema.TABLES t
+         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'quota_token_totals'",
+    )
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut retry = match (existing, table) {
+        (None, Some(create)) => create.to_owned(),
+        (Some(1), _) => String::new(),
+        _ => return Err("unexpected schema during quota migration recovery".into()),
+    };
+    for (suffix, timing, event, definition) in triggers {
+        let name = format!("quota_usage_{suffix}");
+        let header = format!("CREATE TRIGGER {name} {timing} {event} ON quota_usage FOR EACH ROW");
+        let body = definition
+            .strip_prefix(&header)
+            .and_then(|sql| sql.strip_suffix(';'))
+            .ok_or("unexpected quota trigger definition")?
+            .trim();
+        let matching = sqlx::query_scalar::<_, i64>(
+            "SELECT CASE WHEN CAST(EVENT_OBJECT_TABLE AS BINARY) = 'quota_usage' AND ACTION_TIMING = ? \
+                    AND EVENT_MANIPULATION = ? \
+                    AND CAST(REPLACE(ACTION_STATEMENT, CHAR(13, 10), CHAR(10)) AS BINARY) \
+                        IN (CAST(? AS BINARY), CAST(? AS BINARY)) \
+                    THEN 1 ELSE 0 END \
+             FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = ?",
+        )
+        .bind(timing)
+        .bind(event)
+        .bind(body)
+        .bind(format!("{body};"))
+        .bind(&name)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(|e| e.to_string())?;
+        match matching {
+            Some(1) => continue,
+            Some(_) => {
+                return Err(format!(
+                    "conflicting trigger during quota migration: {name}"
+                ));
+            }
+            None => {
+                retry.push('\n');
+                retry.push_str(definition);
+            }
+        }
+    }
+    // The backfill is an upsert, safe to repeat after any committed prefix.
+    if !backfill.is_empty() {
+        retry.push('\n');
+        retry.push_str(backfill);
+    }
+    let start = std::time::Instant::now();
+    if !retry.is_empty() {
+        connection
+            .execute(retry.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    sqlx::query("UPDATE _sqlx_migrations SET success = TRUE, execution_time = ? WHERE version = ? AND success = FALSE")
+        .bind(start.elapsed().as_nanos() as i64)
+        .bind(version)
+        .execute(connection)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1099,7 +1223,12 @@ impl Store {
         token: &str,
         kind: &str,
     ) -> Result<Option<(Option<i64>, String)>, String> {
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Reserve the WAL writer before reading the snapshot we will delete from.
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         let Some(row) = sqlx::query(
             "SELECT kind, user_id, state, expires_at FROM webauthn_challenges WHERE token_hash = ?",
         )
@@ -1110,6 +1239,10 @@ impl Store {
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if auth_tests::PROBE_CHALLENGE_LOCK.try_with(|_| ()).is_ok() {
+            auth_tests::assert_writer_blocked(self).await;
+        }
         sqlx::query("DELETE FROM webauthn_challenges WHERE token_hash = ?")
             .bind(token_hash(token))
             .execute(&mut transaction)
@@ -4021,8 +4154,13 @@ impl Store {
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
-            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
-                return Err("plugin changed during installation, review it again".into());
+            if result.rows_affected() == 0 {
+                if reviewed_sha256.is_some() {
+                    return Err("plugin changed during installation, review it again".into());
+                }
+                if self.plugin(&record.id).await?.is_none() {
+                    return Err("plugin removed during installation".into());
+                }
             }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -4318,6 +4456,58 @@ fn normalize_expiration(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    tokio::task_local! {
+        pub(super) static PROBE_CHALLENGE_LOCK: ();
+    }
+
+    pub(super) async fn assert_writer_blocked(store: &Store) {
+        let mut writer = store.pool.raw().acquire().await.unwrap();
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let error = sqlx::query("INSERT INTO write_probe VALUES (1)")
+            .execute(&mut *writer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("5")
+        );
+    }
+
+    #[tokio::test]
+    async fn challenge_consumption_reserves_the_wal_writer_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("challenge.db"))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE write_probe (value INTEGER)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let challenge = store
+            .create_passkey_challenge("login", None, "{}")
+            .await
+            .unwrap();
+        let taken = PROBE_CHALLENGE_LOCK
+            .scope((), store.take_passkey_challenge(&challenge, "login"))
+            .await
+            .unwrap();
+        assert!(taken.is_some());
+        sqlx::query("INSERT INTO write_probe VALUES (1)")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .take_passkey_challenge(&challenge, "login")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn client_key_limits_reject_negative_values() {

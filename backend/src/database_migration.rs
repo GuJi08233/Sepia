@@ -82,10 +82,13 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "mcp_audit",
 ];
 
-/// Tables derived from the request rows (`rollup.rs`). They are rebuilt from
-/// the imported data and are never imported, like the SQLite bookkeeping.
-pub(crate) const DERIVED_TABLES: &[&str] =
-    &["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"];
+/// Rebuilt from the imported requests or quota buckets, never copied.
+pub(crate) const DERIVED_TABLES: &[&str] = &[
+    "usage_hourly",
+    "usage_hourly_dirty",
+    "usage_rollup_meta",
+    "quota_token_totals",
+];
 
 /// Tables an older source database may predate. A destination always has them
 /// Tables an older source database may predate. A destination always has them

@@ -61,7 +61,10 @@ pub struct PluginInstallSnapshot {
     pub from_version: Option<String>,
     /// `validating`, `migrating`, `storing`, `reloading`, `done` or `failed`.
     pub phase: &'static str,
-    /// Why nothing was stored, when the job ended failed.
+    /// None while writing or if the write outcome could not be confirmed.
+    pub committed: Option<bool>,
+    pub failed_phase: Option<&'static str>,
+    /// Failure of the reported step, including reload after a successful commit.
     pub error: Option<String>,
 }
 
@@ -87,7 +90,21 @@ impl PluginInstallJob {
             plugin_id: self.plugin_id.clone(),
             version: self.version.clone(),
             from_version: self.from_version.clone(),
-            phase: progress.phase,
+            phase: match &progress.outcome {
+                Some(Ok(())) => "done",
+                Some(Err(_)) => "failed",
+                None => progress.phase,
+            },
+            committed: match progress.phase {
+                "reloading" => Some(true),
+                "storing" => None,
+                _ => Some(false),
+            },
+            failed_phase: progress
+                .outcome
+                .as_ref()
+                .is_some_and(Result::is_err)
+                .then_some(progress.phase),
             error: progress
                 .outcome
                 .as_ref()
@@ -99,10 +116,9 @@ impl PluginInstallJob {
         self.progress.lock().unwrap().phase = phase;
     }
 
-    fn end(&self, phase: &'static str, outcome: Result<(), String>) {
-        let mut progress = self.progress.lock().unwrap();
-        progress.phase = phase;
-        progress.outcome = Some(outcome);
+    fn end(&self, outcome: Result<(), String>) {
+        // Keep the last step so a terminal snapshot can identify where it failed.
+        self.progress.lock().unwrap().outcome = Some(outcome);
     }
 }
 
@@ -263,18 +279,8 @@ pub async fn start_install(
             &review,
         )
         .await;
-        let done = outcome.is_ok();
-        task_job.end(if done { "done" } else { "failed" }, outcome);
+        task_job.end(outcome);
         task_state.plugin_install_jobs.release(&task_job.plugin_id);
-        if done {
-            // Plugins are mirrored to replicas: they learn of the newer
-            // configuration here, since the install request's own bump
-            // happened before the plugin existed.
-            if let Err(error) = task_state.store.bump_config_version().await {
-                eprintln!("config version bump failed: {error}");
-            }
-            task_state.events.publish(&["plugins"]);
-        }
     });
     Ok(job)
 }
@@ -328,5 +334,17 @@ async fn run(
         .insert_plugin_checked(record, replace, reviewed_sha256)
         .await?;
     job.set_phase("reloading");
-    state.plugins.write().await.reload(&state.store).await
+    let reload = state.plugins.write().await.reload(&state.store).await;
+
+    // The record is committed even when this process could not reload it.
+    // The 202 response may have notified observers before it was stored.
+    if state.store.bump_config_version().await.is_err() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "plugin stored but config version bump failed"
+        );
+    }
+    state.events.publish(&["plugins"]);
+    reload
 }

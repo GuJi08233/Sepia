@@ -1125,8 +1125,310 @@ const BACKUP_IMPORT_LIMIT: u64 = 64 << 30;
 fn valid_upload_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-fn upload_part_path(directory: &std::path::Path, id: &str) -> std::path::PathBuf {
-    directory.join("backups").join(format!(".upload-{id}.part"))
+// All gateway states in this process share the same bounded set of locks.
+// Only the writable name participates in upload operations. The importer owns
+// a different name after sealing, until it registers or removes the archive.
+mod upload {
+    use super::{Response, StatusCode, error, valid_upload_id};
+    use std::{
+        collections::HashMap,
+        fs, io,
+        path::{Path, PathBuf},
+        sync::LazyLock,
+    };
+    use tokio::sync::Mutex;
+
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Failure {
+        Missing,
+        Offset,
+        Empty,
+        Io,
+        Damaged,
+    }
+
+    impl Failure {
+        pub(super) fn response(self) -> Response {
+            match self {
+                Self::Missing => error(StatusCode::NOT_FOUND, "backup upload not found"),
+                Self::Offset => error(StatusCode::CONFLICT, "backup upload offset mismatch"),
+                Self::Empty => error(StatusCode::BAD_REQUEST, "empty backup upload chunk"),
+                Self::Io | Self::Damaged => {
+                    error(StatusCode::INTERNAL_SERVER_ERROR, "backup upload failed")
+                }
+            }
+        }
+    }
+
+    impl From<io::Error> for Failure {
+        fn from(error: io::Error) -> Self {
+            if error.kind() == io::ErrorKind::NotFound {
+                Self::Missing
+            } else {
+                Self::Io
+            }
+        }
+    }
+
+    // Unfinished parts are discarded on restart. Keep the declared length
+    // under the same lock as the part, and revoke it on an unrecoverable write.
+    type Uploads = HashMap<PathBuf, u64>;
+    static LOCKS: LazyLock<[Mutex<Uploads>; 64]> =
+        LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+
+    fn lock(id: &str) -> &'static Mutex<Uploads> {
+        // IDs are validated ASCII hex, and are random from the first byte.
+        &LOCKS[usize::from_str_radix(&id[..2], 16).unwrap() % LOCKS.len()]
+    }
+
+    async fn locked<T: Send + 'static>(
+        directory: &Path,
+        id: &str,
+        operation: impl FnOnce(&Path, &mut Uploads) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let part = directory
+            .join("backups")
+            .join(format!(".upload-{}.part", id.to_ascii_lowercase()));
+        let mut guard = lock(id).lock().await;
+        // Cancellation of the HTTP future must not unlock a pending file write.
+        tokio::task::spawn_blocking(move || operation(&part, &mut guard))
+            .await
+            .map_err(|_| Failure::Io)?
+    }
+
+    fn abandoned(path: &Path) -> bool {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|idle| idle.as_secs() >= 24 * 60 * 60)
+    }
+
+    pub(super) async fn begin(directory: &Path, total_bytes: u64) -> Result<String, Failure> {
+        let dir = directory.join("backups");
+        let stale = tokio::task::spawn_blocking(move || {
+            crate::private_file::ensure_directory(&dir)?;
+            Ok::<_, io::Error>(
+                fs::read_dir(dir)?
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name();
+                        let id = name
+                            .to_str()?
+                            .strip_prefix(".upload-")?
+                            .strip_suffix(".part")?;
+                        (valid_upload_id(id) && abandoned(&entry.path())).then(|| id.to_owned())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|_| Failure::Io)??;
+        for id in stale {
+            let _ = locked(directory, &id, |part, uploads| {
+                if abandoned(part) && fs::remove_file(part).is_ok() {
+                    uploads.remove(part);
+                }
+                Ok(())
+            })
+            .await;
+        }
+        loop {
+            let id = hex::encode(rand::random::<[u8; 16]>());
+            if locked(directory, &id, move |part, uploads| {
+                if part.try_exists()? || uploads.contains_key(part) {
+                    return Ok(false);
+                }
+                crate::db_settings::write_private_file(part, &[]).map_err(|_| Failure::Io)?;
+                uploads.insert(part.to_owned(), total_bytes);
+                Ok(true)
+            })
+            .await?
+            {
+                return Ok(id);
+            }
+        }
+    }
+
+    pub(super) async fn append(
+        directory: &Path,
+        id: &str,
+        offset: u64,
+        body: axum::body::Bytes,
+    ) -> Result<u64, Failure> {
+        locked(directory, id, move |part, uploads| {
+            append_checked(part, uploads, offset, body.len() as u64, |file| {
+                io::Write::write_all(file, &body)
+            })
+        })
+        .await
+    }
+
+    fn append_checked(
+        part: &Path,
+        uploads: &mut Uploads,
+        offset: u64,
+        size: u64,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> Result<u64, Failure> {
+        let mut file = fs::OpenOptions::new().append(true).open(part)?;
+        let total = *uploads.get(part).ok_or(Failure::Damaged)?;
+        let current = file.metadata()?.len();
+        if size == 0 {
+            return Err(Failure::Empty);
+        }
+        let end = current.checked_add(size).ok_or(Failure::Offset)?;
+        if current != offset || end > total {
+            return Err(Failure::Offset);
+        }
+        if write(&mut file).is_ok() && file.metadata().is_ok_and(|m| m.len() == end) {
+            return Ok(end);
+        }
+        // A partial write is retryable only after restoring the previous length.
+        drop(file);
+        let restored = fs::OpenOptions::new()
+            .write(true)
+            .open(part)
+            .and_then(|file| {
+                file.set_len(current)?;
+                file.metadata()
+            });
+        if !restored.is_ok_and(|m| m.len() == current) {
+            let quarantine = part.with_file_name(format!(".damaged-{}.part", uuid::Uuid::new_v4()));
+            uploads.remove(part);
+            let _ = fs::rename(part, quarantine);
+        }
+        Err(Failure::Io)
+    }
+
+    struct Sealed(PathBuf);
+
+    impl Drop for Sealed {
+        fn drop(&mut self) {
+            if !self.0.as_os_str().is_empty() {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    pub(super) async fn finish<T: Send + 'static>(
+        directory: &Path,
+        id: &str,
+        register: impl FnOnce(PathBuf) -> T + Send + 'static,
+    ) -> Result<T, Failure> {
+        let sealed_name = format!(".importing-{id}-{}.part", uuid::Uuid::new_v4());
+        locked(directory, id, move |part, uploads| {
+            let metadata = fs::symlink_metadata(part)?;
+            if !metadata.is_file() {
+                return Err(Failure::Missing);
+            }
+            if metadata.len() != *uploads.get(part).ok_or(Failure::Damaged)? {
+                return Err(Failure::Offset);
+            }
+            let path = part.with_file_name(sealed_name);
+            fs::rename(part, &path)?;
+            uploads.remove(part);
+            // Registration is synchronous and in the same blocking task as
+            // rename. Disconnecting cannot leave an unowned sealed file.
+            let mut sealed = Sealed(path);
+            let job = register(sealed.0.clone());
+            sealed.0.clear();
+            Ok(job)
+        })
+        .await
+    }
+
+    pub(super) async fn abort(directory: &Path, id: &str) -> Result<(), Failure> {
+        locked(directory, id, |part, uploads| {
+            match fs::remove_file(part) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(_) => return Err(Failure::Io),
+            }
+            uploads.remove(part);
+            Ok(())
+        })
+        .await
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn same_offset_has_one_winner_and_only_one_import_can_claim_it() {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let id = begin(dir, 5).await.unwrap();
+            let alias = id.to_ascii_uppercase();
+            assert_eq!(append(dir, &id, 0, "abc".into()).await, Ok(3));
+            assert_eq!(append(dir, &alias, 3, "".into()).await, Err(Failure::Empty));
+            let (a, b) = tokio::join!(
+                append(dir, &id, 3, "de".into()),
+                append(dir, &alias, 3, "fg".into())
+            );
+            let expected = match (a, b) {
+                (Ok(5), Err(Failure::Offset)) => b"abcde",
+                (Err(Failure::Offset), Ok(5)) => b"abcfg",
+                _ => panic!("expected one append and one conflict"),
+            };
+            let (a, b) = tokio::join!(finish(dir, &id, |p| p), finish(dir, &id, |p| p));
+            let sealed = match (a, b) {
+                (Ok(path), Err(Failure::Missing)) | (Err(Failure::Missing), Ok(path)) => path,
+                _ => panic!("expected one sealed upload"),
+            };
+            assert_eq!(append(dir, &id, 5, "h".into()).await, Err(Failure::Missing));
+            abort(dir, &alias).await.unwrap();
+            assert_eq!(fs::read(&sealed).unwrap(), expected.as_slice());
+            crate::backup::remove_interrupted_work(dir);
+            assert!(!sealed.exists());
+        }
+
+        #[tokio::test]
+        async fn early_finish_leaves_the_last_chunk_writable() {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let id = begin(dir, 3).await.unwrap();
+            assert_eq!(append(dir, &id, 0, "ab".into()).await, Ok(2));
+            assert_eq!(append(dir, &id, 2, "cd".into()).await, Err(Failure::Offset));
+            let (early, last) = tokio::join!(
+                biased;
+                finish(dir, &id, |p| p),
+                append(dir, &id, 2, "c".into())
+            );
+            assert_eq!(early, Err(Failure::Offset));
+            assert_eq!(last, Ok(3));
+            let sealed = finish(dir, &id, |p| p).await.unwrap();
+            assert_eq!(fs::read(sealed).unwrap(), b"abc");
+        }
+
+        #[tokio::test]
+        async fn cancelled_writer_keeps_the_lock_and_a_short_write_is_rolled_back() {
+            let directory = tempfile::tempdir().unwrap();
+            let dir = directory.path();
+            let id = begin(dir, 2).await.unwrap();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let path = dir.to_owned();
+            let writer_id = id.clone();
+            let task = tokio::spawn(async move {
+                locked(&path, &writer_id, move |part, uploads| {
+                    append_checked(part, uploads, 0, 2, |file| {
+                        io::Write::write_all(file, b"x")?;
+                        entered.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Err(io::Error::other("interrupted"))
+                    })
+                })
+                .await
+            });
+            ready.await.unwrap();
+            task.abort();
+            let _ = task.await;
+            assert!(lock(&id.to_ascii_uppercase()).try_lock().is_err());
+            resume.send(()).unwrap();
+            assert_eq!(append(dir, &id, 0, "ok".into()).await, Ok(2));
+        }
+    }
 }
 
 /// The bootstrap token of a recovery upload. A chunk's body is raw archive
@@ -1245,39 +1547,10 @@ async fn backup_import_begin(
             "backup directory unavailable",
         );
     }
-    // An upload nothing has been written to for a day was abandoned; a live
-    // one keeps its file, so two uploads no longer discard each other.
-    const ABANDONED_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-    let stale = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".upload-") && name.ends_with(".part"))
-        })
-        .filter(|path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|idle| idle > ABANDONED_UPLOAD)
-        })
-        .collect::<Vec<_>>();
-    for path in stale {
-        let _ = std::fs::remove_file(path);
+    match upload::begin(&state.data_directory, input.total_bytes).await {
+        Ok(id) => Json(json!({"upload_id": id})).into_response(),
+        Err(failure) => failure.response(),
     }
-    let id = hex::encode(rand::random::<[u8; 16]>());
-    let part = upload_part_path(&state.data_directory, &id);
-    if crate::db_settings::write_private_file(&part, &[]).is_err() {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "backup upload could not be started",
-        );
-    }
-    Json(json!({"upload_id": id})).into_response()
 }
 
 async fn backup_import_chunk(
@@ -1292,25 +1565,10 @@ async fn backup_import_chunk(
     if !valid_upload_id(&query.upload_id) {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
-    let part = upload_part_path(&state.data_directory, &query.upload_id);
-    let Ok(current) = std::fs::metadata(&part) else {
-        return error(StatusCode::NOT_FOUND, "backup upload not found");
-    };
-    // The offset is the uploader's resume position: a replayed or skipped
-    // chunk can never append to the wrong place.
-    if current.len() != query.offset || current.len() + body.len() as u64 > BACKUP_IMPORT_LIMIT {
-        return error(StatusCode::CONFLICT, "backup upload offset mismatch");
+    match upload::append(&state.data_directory, &query.upload_id, query.offset, body).await {
+        Ok(bytes) => Json(json!({"bytes": bytes})).into_response(),
+        Err(failure) => failure.response(),
     }
-    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&part) else {
-        return error(StatusCode::NOT_FOUND, "backup upload not found");
-    };
-    if std::io::Write::write_all(&mut file, &body).is_err() {
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "backup upload write failed",
-        );
-    }
-    Json(json!({"bytes": current.len() + body.len() as u64})).into_response()
 }
 
 async fn backup_import_finish(
@@ -1325,20 +1583,23 @@ async fn backup_import_finish(
     if !valid_upload_id(&input.upload_id) {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
-    let part = upload_part_path(&state.data_directory, &input.upload_id);
-    if !part.is_file() {
-        return error(StatusCode::NOT_FOUND, "backup upload not found");
+    let directory = state.data_directory.clone();
+    let id = input.upload_id.to_ascii_lowercase();
+    let job_id = id.clone();
+    match upload::finish(&directory, &id, move |part| {
+        crate::backup_import::start_import(
+            &state,
+            &job_id,
+            part,
+            &input.recovery_password,
+            caller == ImportCaller::Recovery,
+        )
+    })
+    .await
+    {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job.snapshot())).into_response(),
+        Err(failure) => failure.response(),
     }
-    // Decrypting the whole archive to validate it takes as long as the
-    // archive is large, so it runs as a job the console follows by upload id.
-    let job = crate::backup_import::start_import(
-        &state,
-        &input.upload_id,
-        part,
-        &input.recovery_password,
-        caller == ImportCaller::Recovery,
-    );
-    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
 
 /// `GET /backups/import/{import_id}` — the import job by its random upload
@@ -1351,7 +1612,7 @@ async fn backup_import_status(
 ) -> Response {
     match state
         .backup_import_jobs
-        .get(&import_id)
+        .get(&import_id.to_ascii_lowercase())
         .filter(|_| valid_upload_id(&import_id))
     {
         Some(job) => Json(job.snapshot()).into_response(),
@@ -1370,8 +1631,10 @@ async fn backup_import_abort(
     if !valid_upload_id(&query.upload_id) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    let _ = std::fs::remove_file(upload_part_path(&state.data_directory, &query.upload_id));
-    StatusCode::NO_CONTENT.into_response()
+    match upload::abort(&state.data_directory, &query.upload_id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => failure.response(),
+    }
 }
 
 async fn backup_restore(

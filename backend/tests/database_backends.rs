@@ -278,6 +278,154 @@ async fn mysql_backend_contract_when_test_server_configured() {
     run_remote_contract(DatabaseKind::MySql, "MySQL", &base_url).await;
 }
 
+#[tokio::test]
+async fn missing_rollup_meta_blocks_startup_and_switch_before_first_marker() {
+    assert_missing_rollup_meta_rejected(Backend::Sqlite(tempfile::tempdir().unwrap())).await;
+    for (variable, kind) in [
+        (POSTGRES_URL, DatabaseKind::Postgres),
+        (MYSQL_URL, DatabaseKind::MySql),
+    ] {
+        let Some(base) = configured_test_server(variable, kind) else {
+            continue;
+        };
+        let isolated = IsolatedDatabase::create(kind, &base).await.unwrap();
+        let backend = Backend::Server(isolated.url());
+        let outcome = tokio::spawn(assert_missing_rollup_meta_rejected(backend)).await;
+        isolated.teardown().await;
+        report(outcome);
+    }
+}
+
+async fn assert_missing_rollup_meta_rejected(backend: Backend) {
+    use sepia_gateway::db_settings::{DatabaseConfig, preflight, verify_existing_keystore};
+    use sqlx::Connection;
+
+    let keys = KeyStore::testing();
+    let directory = tempfile::tempdir().unwrap();
+    let url = backend.url();
+    let config = DatabaseConfig {
+        kind: DatabaseKind::from_url(&url).unwrap(),
+        url,
+    };
+    // Keep all successful migration records and the seeded write lock intact.
+    drop(backend.connect().await);
+    let mut db = sqlx::AnyConnection::connect(&config.url).await.unwrap();
+    sqlx::query("DROP TABLE usage_rollup_meta")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let startup = verify_existing_keystore(&config, directory.path(), &keys)
+        .await
+        .expect_err("startup accepted a schema missing usage_rollup_meta");
+    assert!(startup.contains("incomplete Sepia schema"), "{startup}");
+    let switch = preflight(&config, directory.path(), &keys, "connect")
+        .await
+        .expect_err("switch accepted a schema missing usage_rollup_meta");
+    assert!(switch.contains("incomplete Sepia schema"), "{switch}");
+    assert!(
+        sqlx::query("SELECT 1 FROM keystore_metadata")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+// This test account can create/drop a temporary database but lacks TRIGGER.
+#[tokio::test]
+async fn mysql_refuses_missing_trigger_before_creating_migration_metadata() {
+    use sepia_gateway::db_settings::{DatabaseConfig, verify_existing_keystore};
+    use sqlx::{Connection, migrate::Migrate};
+
+    let kind = DatabaseKind::MySql;
+    let Some(base) = configured_test_server("SEPIA_TEST_MYSQL_NO_TRIGGER_URL", kind) else {
+        return;
+    };
+    let isolated = IsolatedDatabase::create(kind, &base).await.unwrap();
+    let config = DatabaseConfig {
+        kind,
+        url: isolated.url(),
+    };
+    let outcome = tokio::spawn(async move {
+        assert!(
+            Store::connect_url(&config.url)
+                .await
+                .is_err_and(|error| error.contains("TRIGGER on quota_usage"))
+        );
+        let mut db = sqlx::AnyConnection::connect(&config.url).await.unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        // A previous launcher may have left just an empty metadata table.
+        db.ensure_migrations_table().await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        assert!(
+            !verify_existing_keystore(&config, directory.path(), &KeyStore::testing())
+                .await
+                .unwrap()
+        );
+    })
+    .await;
+    isolated.teardown().await;
+    report(outcome);
+}
+
+// Read-only 0019 fixtures with the usual schema and DML grants. A grant on
+// an unrelated table or column must not satisfy a 0020 prerequisite.
+#[tokio::test]
+async fn restricted_upgrade_requires_quota_trigger_privilege() {
+    use sepia_gateway::db_settings::{DatabaseConfig, preflight};
+
+    for (variable, kind, required) in [
+        (
+            "SEPIA_TEST_POSTGRES_RESTRICTED_URL",
+            DatabaseKind::Postgres,
+            "TRIGGER on quota_usage",
+        ),
+        (
+            "SEPIA_TEST_MYSQL_RESTRICTED_URL",
+            DatabaseKind::MySql,
+            "TRIGGER on quota_usage",
+        ),
+        (
+            "SEPIA_TEST_POSTGRES_NO_REFERENCES_URL",
+            DatabaseKind::Postgres,
+            "REFERENCES on client_keys(id)",
+        ),
+        (
+            "SEPIA_TEST_MYSQL_NO_REFERENCES_URL",
+            DatabaseKind::MySql,
+            "REFERENCES on client_keys(id)",
+        ),
+        ("SEPIA_TEST_MYSQL_BINLOG_URL", DatabaseKind::MySql, "SUPER"),
+        (
+            "SEPIA_TEST_MYSQL_NO_TOTALS_DML_URL",
+            DatabaseKind::MySql,
+            "SELECT, INSERT, UPDATE, DELETE on quota_token_totals",
+        ),
+        (
+            "SEPIA_TEST_POSTGRES_NO_PLPGSQL_URL",
+            DatabaseKind::Postgres,
+            "USAGE on language plpgsql",
+        ),
+    ] {
+        let Some(url) = configured_test_server(variable, kind) else {
+            continue;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config = DatabaseConfig { kind, url };
+        let result = preflight(&config, directory.path(), &KeyStore::testing(), "connect").await;
+        assert!(
+            result.is_err_and(|message| message.contains(required)),
+            "{variable}"
+        );
+    }
+}
+
 async fn run_remote_contract(kind: DatabaseKind, label: &str, base_url: &str) {
     let isolated = IsolatedDatabase::create(kind, base_url)
         .await
@@ -415,11 +563,185 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
     }
 }
 
+async fn mysql_restart_before_first_marker(url: &str, keys: &KeyStore) {
+    use sepia_gateway::db_settings::{DatabaseConfig, preflight, verify_existing_keystore};
+    use sqlx::Connection;
+
+    let config = DatabaseConfig {
+        kind: DatabaseKind::MySql,
+        url: url.to_owned(),
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = sqlx::AnyConnection::connect(url).await.unwrap();
+    // Interrupt 0021 after its trigger committed, then retry in place.
+    sqlx::query("UPDATE _sqlx_migrations SET success = FALSE WHERE version = 21")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    drop(Store::connect_url(url).await.unwrap());
+    sqlx::Executor::execute(&mut db, "DROP TRIGGER quota_usage_restore")
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 21")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    // A clean 0020 with no marker is still eligible for bootstrap.
+    assert!(
+        preflight(&config, directory.path(), keys, "connect")
+            .await
+            .unwrap()
+            .empty
+    );
+    mysql_rejects_missing_write_lock(&mut db, &config, directory.path(), keys).await;
+    // All three triggers committed, but the migration record is still dirty.
+    sqlx::query("UPDATE _sqlx_migrations SET success = FALSE WHERE version = 20")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        !verify_existing_keystore(&config, directory.path(), keys)
+            .await
+            .unwrap()
+    );
+    drop(Store::connect_url(url).await.unwrap());
+    // A second interruption happens after repair and before verify_keystore.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = FALSE")
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        !verify_existing_keystore(&config, directory.path(), keys)
+            .await
+            .unwrap()
+    );
+    assert!(
+        preflight(&config, directory.path(), keys, "connect")
+            .await
+            .unwrap()
+            .empty
+    );
+
+    sqlx::query("INSERT INTO workspace_settings (`key`, `value`) VALUES ('probe', '1')")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(
+        verify_existing_keystore(&config, directory.path(), keys)
+            .await
+            .is_err_and(|error| error.contains("keystore marker is missing"))
+    );
+    sqlx::query("DELETE FROM workspace_settings WHERE `key` = 'probe'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+}
+
+async fn mysql_rejects_missing_write_lock(
+    db: &mut sqlx::AnyConnection,
+    config: &sepia_gateway::db_settings::DatabaseConfig,
+    directory: &std::path::Path,
+    keys: &KeyStore,
+) {
+    use sepia_gateway::db_settings::{preflight, verify_existing_keystore};
+
+    // Restart cannot recreate a missing lock row or table once migrations
+    // are marked successful. Both inspection paths must remain read-only.
+    for damage in [
+        "DELETE FROM sepia_write_lock WHERE id = 1",
+        "DROP TABLE sepia_write_lock",
+    ] {
+        sqlx::query(damage).execute(&mut *db).await.unwrap();
+        assert!(
+            verify_existing_keystore(config, directory, keys)
+                .await
+                .is_err_and(|error| error.contains("incomplete Sepia schema")),
+            "{damage}"
+        );
+        assert!(
+            preflight(config, directory, keys, "connect")
+                .await
+                .is_err_and(|error| error.contains("incomplete Sepia schema")),
+            "{damage}"
+        );
+        assert!(
+            sqlx::query("SELECT 1 FROM keystore_metadata")
+                .fetch_optional(&mut *db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    sqlx::Executor::execute(db, include_str!("../migrations/mysql/0002_write_lock.sql"))
+        .await
+        .unwrap();
+}
+
+async fn mysql_rejects_non_unique_quota_total(url: &str, db: &sqlx::AnyPool, key_id: i64) {
+    // Keep the original columns and cascading FK. A composite primary key
+    // still permits two totals for this client.
+    sqlx::query(
+        "ALTER TABLE quota_token_totals DROP PRIMARY KEY, ADD PRIMARY KEY (client_key_id, tokens)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO quota_token_totals VALUES (?, 17), (?, 23)")
+        .bind(key_id)
+        .bind(key_id)
+        .execute(db)
+        .await
+        .unwrap();
+    let schema = || sqlx::query_as::<_, (String, String)>("SHOW CREATE TABLE quota_token_totals");
+    let before = schema().fetch_one(db).await.unwrap();
+    assert!(Store::connect_url(url).await.is_err_and(|error| {
+        error.contains("unexpected schema during quota migration recovery")
+    }));
+    assert_eq!(schema().fetch_one(db).await.unwrap(), before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT tokens FROM quota_token_totals WHERE client_key_id = ? ORDER BY tokens"
+        )
+        .bind(key_id)
+        .fetch_all(db)
+        .await
+        .unwrap(),
+        [17, 23]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() \
+             AND EVENT_OBJECT_TABLE = 'quota_usage'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
+    sqlx::query("DELETE FROM quota_token_totals WHERE client_key_id = ?")
+        .bind(key_id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE quota_token_totals DROP PRIMARY KEY, ADD PRIMARY KEY (client_key_id)")
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
     // Fresh schema + keystore continuity marker ----------------------------
     let store = backend.connect().await;
+    if let Backend::Server(url) = &backend
+        && DatabaseKind::from_url(url).unwrap() == DatabaseKind::MySql
+    {
+        mysql_restart_before_first_marker(url, &keys).await;
+    }
     let instance_guard = store.acquire_instance_lock().await.unwrap();
     if instance_guard.is_some() {
         assert!(
@@ -795,7 +1117,139 @@ async fn backend_contract(backend: Backend) {
         "the rejected reservation must report a quota error, got {rejected:?}"
     );
     if let Ok(reservation) = first.as_ref().or(second.as_ref()) {
-        assert!(store.settle_quota(reservation, 10).await.unwrap());
+        assert!(store.settle_quota(reservation, 0).await.unwrap());
+    }
+
+    // A refund can precede the next reservation after a total is lost.
+    // The old nine-token bucket must still count on every engine.
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&backend.url())
+        .await
+        .unwrap();
+    let mark = &backend.marks(1)[0];
+    sqlx::query(&format!(
+        "INSERT INTO quota_usage (client_key_id, period, tokens) VALUES ({mark}, '202001010000', 9)"
+    ))
+    .bind(boundary.id)
+    .execute(&side)
+    .await
+    .unwrap();
+    let refund = store
+        .reserve_quota(boundary.id, "scoped-a", 1)
+        .await
+        .unwrap();
+    let delete_total = async || {
+        let deleted = sqlx::query(&format!(
+            "DELETE FROM quota_token_totals WHERE client_key_id = {mark}"
+        ))
+        .bind(boundary.id)
+        .execute(&side)
+        .await
+        .expect("the quota totals migration must create quota_token_totals");
+        assert_eq!(
+            deleted.rows_affected(),
+            1,
+            "expected an existing quota total"
+        );
+    };
+    delete_total().await;
+    assert!(store.settle_quota(&refund, 0).await.unwrap());
+    assert_eq!(
+        store
+            .reserve_quota(boundary.id, "scoped-a", 2)
+            .await
+            .unwrap_err(),
+        "quota exceeded"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT tokens FROM quota_token_totals WHERE client_key_id = {mark}"
+        ))
+        .bind(boundary.id)
+        .fetch_one(&side)
+        .await
+        .unwrap(),
+        9
+    );
+
+    if config.kind == DatabaseKind::MySql {
+        // Simulate an implicit commit between trigger installations in this
+        // isolated test database. Startup inspection must remain read-only.
+        for statement in [
+            "DROP TRIGGER quota_usage_restore",
+            "DELETE FROM _sqlx_migrations WHERE version = 21",
+            "DROP TRIGGER quota_usage_update",
+            "DROP TRIGGER quota_usage_delete",
+            "DELETE FROM quota_token_totals",
+            "UPDATE _sqlx_migrations SET success = FALSE, execution_time = -1 WHERE version = 20",
+        ] {
+            sqlx::Executor::execute(&side, statement).await.unwrap();
+        }
+        mysql_rejects_non_unique_quota_total(&config.url, &side, boundary.id).await;
+        assert!(
+            sepia_gateway::db_settings::verify_existing_keystore(
+                &config,
+                config_directory.path(),
+                &keys
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE success = FALSE"
+            )
+            .fetch_one(&side)
+            .await
+            .unwrap(),
+            1
+        );
+        // A different trigger can have the same name, timing and table.
+        sqlx::Executor::execute(
+            &side,
+            "CREATE TRIGGER quota_usage_update AFTER UPDATE ON quota_usage \
+             FOR EACH ROW SET @foreign_update = NEW.client_key_id",
+        )
+        .await
+        .unwrap();
+        assert!(Store::connect_url(&config.url).await.is_err_and(|error| {
+            error.contains("conflicting trigger during quota migration: quota_usage_update")
+        }));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() \
+                 AND TRIGGER_NAME = 'quota_usage_update' AND ACTION_STATEMENT LIKE '%@foreign_update%'"
+            )
+            .fetch_one(&side)
+            .await
+            .unwrap(),
+            1
+        );
+        sqlx::Executor::execute(&side, "DROP TRIGGER quota_usage_update")
+            .await
+            .unwrap();
+        let resumed = backend.connect().await;
+        assert_eq!(
+            resumed
+                .reserve_quota(boundary.id, "scoped-a", 2)
+                .await
+                .unwrap_err(),
+            "quota exceeded"
+        );
+        let last = resumed
+            .reserve_quota(boundary.id, "scoped-a", 1)
+            .await
+            .unwrap();
+        assert!(resumed.settle_quota(&last, 0).await.unwrap());
+        let triggers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = 'quota_usage'",
+        )
+        .fetch_one(&side)
+        .await
+        .unwrap();
+        assert_eq!(triggers, 4);
     }
 
     // Responses: background flag, cancellation monotonicity, JSON roundtrip -
@@ -1311,11 +1765,6 @@ async fn backend_contract(backend: Backend) {
 
     // The usage rollup writes its hour keys on every engine ---------------
     install_drivers();
-    let side = sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(&backend.url())
-        .await
-        .unwrap();
     let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
     let marks = backend.marks(2);
     sqlx::query(&format!(
@@ -1344,7 +1793,6 @@ async fn backend_contract(backend: Backend) {
     .await
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
-    side.close().await;
     // The key panel's read is scoped to the key's own rows on every engine:
     // the closed hour from the rollup (the id stored as text) and the current
     // hour from the raw rows (the id bound as an integer).
@@ -1373,6 +1821,56 @@ async fn backend_contract(backend: Backend) {
         analytics["requests"].as_i64(),
         Some(expected),
         "{analytics}"
+    );
+
+    // A replica can write the first new minute after a lost total. The nine
+    // historical units and the one in this upload must exhaust the limit.
+    let source = store
+        .begin_request(boundary.id, ProviderProtocol::OpenAI, "scoped-a")
+        .await
+        .unwrap();
+    store
+        .finish_request(&source, "success", 1, 0, 1)
+        .await
+        .unwrap();
+    let (mut batch, _) = store
+        .backfill_batch("", expected + 1)
+        .await
+        .unwrap()
+        .expect("the completed sample must produce a backfill batch");
+    let mut sample = batch
+        .requests
+        .into_iter()
+        .find(|row| row.id == source)
+        .expect("the backfill batch must include the completed quota sample");
+    sample.id = uuid::Uuid::new_v4().to_string();
+    sample.created_at = "2020-01-01T00:01:00Z".into();
+    batch.requests = vec![sample];
+    batch.attempts.clear();
+    delete_total().await;
+    for counts in [(1, 0), (0, 1)] {
+        assert_eq!(
+            store.accept_backfill(&batch, "replica").await.unwrap(),
+            counts
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT tokens FROM quota_token_totals WHERE client_key_id = {mark}"
+            ))
+            .bind(boundary.id)
+            .fetch_one(&side)
+            .await
+            .unwrap(),
+            10
+        );
+    }
+    side.close().await;
+    assert_eq!(
+        store
+            .reserve_quota(boundary.id, "scoped-a", 1)
+            .await
+            .unwrap_err(),
+        "quota exceeded"
     );
 
     store.clear_requests(None).await.unwrap();

@@ -26,6 +26,8 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// The child waits for the parent to exit before binding the listen port, so
 /// the handoff cannot lose a bind race against the process it replaces.
 pub const HANDOFF_PARENT_PID_ENV: &str = "SEPIA_HANDOFF_PARENT_PID";
+#[cfg(unix)]
+const GATEWAY_LOCK_FD_ENV: &str = "SEPIA_GATEWAY_LOCK_FD";
 /// Maximum wait for the archive response headers or the next body chunk.
 const DOWNLOAD_IDLE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(250)
@@ -62,12 +64,19 @@ pub struct UpdateJob {
 /// The gateway's one in-app update, shared by the apply handler, the job it
 /// spawns and the console's status poll.
 #[derive(Clone, Default)]
-pub struct UpdateJobs(std::sync::Arc<std::sync::Mutex<UpdateJob>>);
+pub struct UpdateJobs {
+    job: std::sync::Arc<std::sync::Mutex<UpdateJob>>,
+    gateway_lock: Option<std::sync::Arc<std::fs::File>>,
+}
 
 impl UpdateJobs {
+    pub fn hold_gateway_lock(&mut self, lock: std::fs::File) {
+        self.gateway_lock = Some(std::sync::Arc::new(lock));
+    }
+
     fn change<T>(&self, change: impl FnOnce(&mut UpdateJob) -> T) -> T {
         let mut job = self
-            .0
+            .job
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         change(&mut job)
@@ -304,6 +313,7 @@ fn version_directory(data_directory: &Path, version: &str) -> PathBuf {
 /// mutates the directory the previous marker referenced; markers written
 /// before that field existed keep resolving to `<updates>/<version>`.
 fn marker_stage_directory(data_directory: &Path, marker: &UpdateMarker) -> Option<PathBuf> {
+    semver::Version::parse(&marker.version).ok()?;
     match marker.directory.as_deref() {
         None => Some(version_directory(data_directory, &marker.version)),
         Some(name) => {
@@ -339,7 +349,7 @@ pub fn staged_binary_path(data_directory: &Path, version: &str) -> PathBuf {
 fn marker_path(data_directory: &Path) -> PathBuf {
     updates_directory(data_directory).join("current.json")
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMarker {
     pub version: String,
     pub staged_at: String,
@@ -348,19 +358,180 @@ pub struct UpdateMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
 }
-pub fn read_marker(data_directory: &Path) -> Option<UpdateMarker> {
-    let bytes = std::fs::read(marker_path(data_directory)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn load_marker(data_directory: &Path) -> Result<Option<UpdateMarker>, String> {
+    read_marker_file(data_directory, &marker_path(data_directory), false)
 }
+
+// Only the gateway owner holding the publication lock can quarantine a
+// malformed record. I/O errors and losing a claim must still stop a launch.
+fn read_marker_file(
+    data_directory: &Path,
+    path: &Path,
+    quarantine: bool,
+) -> Result<Option<UpdateMarker>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read update marker: {error}")),
+    };
+    if let Ok(marker) = serde_json::from_slice::<UpdateMarker>(&bytes)
+        && marker_stage_directory(data_directory, &marker).is_some()
+    {
+        return Ok(Some(marker));
+    }
+    if !quarantine {
+        return Err("invalid update marker".into());
+    }
+    replace_file(
+        path,
+        &updates_directory(data_directory).join("last-invalid.json"),
+    )?;
+    report_handoff_failure(
+        &mut std::io::stderr(),
+        "invalid update marker quarantined as last-invalid.json",
+    );
+    Ok(None)
+}
+
+pub fn read_marker(data_directory: &Path) -> Option<UpdateMarker> {
+    load_marker(data_directory).ok().flatten()
+}
+
+// Startup runs before the database instance lock. Publication, discard and
+// claim must therefore agree on an OS lock in the update directory itself.
+fn open_lock(data_directory: &Path, name: &str) -> Result<std::fs::File, String> {
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(updates_directory(data_directory).join(name))
+        .map_err(|error| format!("cannot open update lock: {error}"))
+}
+
+// Only short filesystem operations run under this lock. Wait for other
+// launchers to finish checking ownership before inspecting or claiming.
+fn lock_updates(data_directory: &Path) -> Result<std::fs::File, String> {
+    let file = open_lock(data_directory, ".handoff.lock")?;
+    file.lock()
+        .map_err(|error| format!("cannot lock updates: {error}"))?;
+    Ok(file)
+}
+
+// An exec successor shares the same open file description and its flock.
+// Duplicate first so an invalid environment value never becomes an owned
+// Rust descriptor. Only consume an inheritable fd for this directory's lock.
+#[cfg(unix)]
+fn inherited_gateway_lock(data_directory: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
+
+    let Some(value) = std::env::var_os(GATEWAY_LOCK_FD_ENV) else {
+        return Ok(None);
+    };
+    let invalid = "invalid inherited gateway lock";
+    let fd = value
+        .to_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&fd| fd >= 3)
+        .ok_or(invalid)?;
+    // SAFETY: fcntl validates the supplied fd and returns a fresh descriptor
+    // with close-on-exec restored for all subsequent child processes.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
+        return Err(invalid.into());
+    }
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(invalid.into());
+    }
+    // SAFETY: the successful duplication above transferred ownership to us.
+    let gateway = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    let actual = gateway.metadata().map_err(|e| e.to_string())?;
+    let expected = std::fs::metadata(updates_directory(data_directory).join(".gateway.lock"))
+        .map_err(|e| e.to_string())?;
+    if !actual.is_file() || actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return Err(invalid.into());
+    }
+    // SAFETY: the verified original was passed across exec for this purpose.
+    // The duplicate keeps the same lock held while we close it.
+    unsafe { libc::close(fd) };
+    Ok(Some(gateway))
+}
+
+#[cfg(windows)]
+pub fn process_running(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut core::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: `pid` is a process identifier; the handle is
+    // closed before returning and never reused.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // Access denied is not proof that the process has exited.
+        return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+    }
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: `handle` came from OpenProcess and is not used afterwards.
+    unsafe { CloseHandle(handle) };
+    status != WAIT_OBJECT_0
+}
+
+// Keep the data directory exclusive from selection through serving. Unix
+// transfers the locked descriptor across exec. Only Windows spawns a new PID.
+pub fn lock_gateway(data_directory: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(updates_directory(data_directory)).map_err(|e| e.to_string())?;
+    let handoff = lock_updates(data_directory)?;
+    #[cfg(windows)]
+    let gateway = {
+        use std::io::Read;
+        let mut owner = [0; 4];
+        if handoff.metadata().map_err(|e| e.to_string())?.len() == 4 {
+            (&handoff)
+                .read_exact(&mut owner)
+                .map_err(|e| e.to_string())?;
+            let pid = u32::from_le_bytes(owner);
+            if pid != 0 && pid != std::process::id() && process_running(pid) {
+                return Err("another gateway is starting a staged update".into());
+            }
+        }
+        open_lock(data_directory, ".gateway.lock")?
+    };
+    #[cfg(unix)]
+    let gateway = match inherited_gateway_lock(data_directory)? {
+        Some(lock) => lock,
+        None => open_lock(data_directory, ".gateway.lock")?,
+    };
+    gateway
+        .try_lock()
+        .map_err(|_| "another gateway is starting or owns the data directory")?;
+    handoff.set_len(0).map_err(|e| e.to_string())?;
+    retire_failed_attempts(data_directory, handoff);
+    Ok(gateway)
+}
+
 #[cfg(test)]
 fn write_marker(data_directory: &Path, version: &str) -> Result<(), String> {
-    write_marker_record(data_directory, version, None)
+    std::fs::create_dir_all(updates_directory(data_directory)).map_err(|e| e.to_string())?;
+    let _lock = lock_updates(data_directory)?;
+    write_marker_record(data_directory, version, None).map(drop)
 }
+
 fn write_marker_record(
     data_directory: &Path,
     version: &str,
     directory: Option<&str>,
-) -> Result<(), String> {
+) -> Result<UpdateMarker, String> {
     let updates = updates_directory(data_directory);
     std::fs::create_dir_all(&updates).map_err(|error| format!("updates directory: {error}"))?;
     let marker = UpdateMarker {
@@ -378,7 +549,7 @@ fn write_marker_record(
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    Ok(())
+    Ok(marker)
 }
 
 /// Publish `source` at `destination`, replacing any existing file. On Unix
@@ -444,42 +615,129 @@ fn windows_replace_file(source: &Path, destination: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Staged update newer than the running binary, if any. An older marker means
-/// the installation (e.g. a rebuilt container image) moved past the staged
-/// update, so the stale staging is removed instead.
-pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
-    let Some(marker) = read_marker(data_directory) else {
-        cleanup_update_work(data_directory, None);
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+struct StagedCandidate {
+    marker: UpdateMarker,
+    binary: PathBuf,
+    frontend: PathBuf,
+}
+
+impl StagedCandidate {
+    fn new(data_directory: &Path, marker: UpdateMarker) -> Result<Self, String> {
+        let directory =
+            marker_stage_directory(data_directory, &marker).ok_or("invalid staged directory")?;
+        Ok(Self {
+            marker,
+            binary: directory.join("bin").join(binary_name()),
+            frontend: directory.join("frontend/dist"),
+        })
+    }
+
+    fn complete(&self) -> bool {
+        self.binary.is_file() && self.frontend.join("index.html").is_file()
+    }
+}
+
+fn select_candidate(data_directory: &Path) -> Result<Option<StagedCandidate>, String> {
+    if !updates_directory(data_directory)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    let lock = lock_updates(data_directory)?;
+    let Some(marker) = load_marker(data_directory)? else {
+        cleanup_update_work(data_directory, None, lock);
+        return Ok(None);
     };
-    let staged = semver::Version::parse(&marker.version).ok()?;
+    // A claimed child may arrive after another package was published.
+    // Finish its own startup without touching the new publication.
+    if running_attempt(data_directory)?.is_some() {
+        return Ok(None);
+    }
+    let staged = semver::Version::parse(&marker.version).map_err(|e| e.to_string())?;
     let current = current_version();
-    if staged < current {
-        let _ = std::fs::remove_file(marker_path(data_directory));
-        if let Some(directory) = marker_stage_directory(data_directory, &marker)
-            && directory != version_directory(data_directory, &current.to_string())
-        {
-            let _ = std::fs::remove_dir_all(directory);
-        }
-        cleanup_update_work(data_directory, None);
-        return None;
+    let directory =
+        marker_stage_directory(data_directory, &marker).ok_or("invalid staged directory")?;
+    if staged <= current {
+        std::fs::remove_file(marker_path(data_directory)).map_err(|e| e.to_string())?;
+        cleanup_update_work(
+            data_directory,
+            (staged == current).then_some(directory.as_path()),
+            lock,
+        );
+        return Ok(None);
     }
-    if staged == current {
-        let active_directory = marker_stage_directory(data_directory, &marker);
-        let _ = std::fs::remove_file(marker_path(data_directory));
-        cleanup_update_work(data_directory, active_directory.as_deref());
-        return None;
+    let candidate = StagedCandidate::new(data_directory, marker)?;
+    cleanup_update_work(data_directory, Some(&directory), lock);
+    Ok(candidate.complete().then_some(candidate))
+}
+
+/// Inspect a newer staging without consuming it. Launchers must claim it first.
+pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    select_candidate(data_directory)
+        .ok()
+        .flatten()
+        .map(|candidate| (candidate.binary, candidate.frontend))
+}
+
+fn claim_candidate(data_directory: &Path, expected: &StagedCandidate) -> Result<(), String> {
+    let _lock = lock_updates(data_directory)?;
+    let marker = load_marker(data_directory)?.ok_or("staged update already consumed")?;
+    let actual = StagedCandidate::new(data_directory, marker)?;
+    if &actual != expected || !actual.complete() {
+        return Err("staged update changed during validation".into());
     }
-    let directory = marker_stage_directory(data_directory, &marker)?;
-    let binary = directory.join("bin").join(binary_name());
-    let frontend = directory.join("frontend/dist");
-    // Only hand off to a complete bundle: a binary alone can come from a
-    // legacy interrupted extraction and would boot without the console.
-    if !binary.is_file() || !frontend.join("index.html").is_file() {
-        return None;
+    let attempt =
+        updates_directory(data_directory).join(format!(".attempt-{}.json", uuid::Uuid::new_v4()));
+    if attempt.try_exists().map_err(|e| e.to_string())? {
+        return Err("update attempt already exists".into());
     }
-    cleanup_update_work(data_directory, Some(&directory));
-    Some((binary, frontend))
+    // This rename is the only launch authorization. Never restore current.json
+    // on exec failure or when the new process exits before reaching startup.
+    std::fs::rename(marker_path(data_directory), attempt)
+        .map_err(|error| format!("cannot claim staged update: {error}"))
+}
+
+async fn validate_candidate(
+    data_directory: &Path,
+    candidate: &StagedCandidate,
+) -> Result<(), String> {
+    if semver::Version::parse(&candidate.marker.version).map_err(|e| e.to_string())?
+        <= current_version()
+        || !candidate.complete()
+    {
+        return Err("staged update is not a complete newer release".into());
+    }
+    if let Err(message) = validate_staged_binary(
+        &candidate.binary,
+        &candidate.frontend,
+        data_directory,
+        &candidate.marker.version,
+    )
+    .await
+    {
+        discard_if_current(data_directory, &candidate.marker);
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// The caller holds the gateway lock until exit or exec. Contention or
+/// losing a claim must stop this launcher before it opens the database.
+pub async fn startup_handoff(data_directory: &Path) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let Some(candidate) = select_candidate(data_directory)? else {
+        return Ok(None);
+    };
+    if let Err(message) = validate_candidate(data_directory, &candidate).await {
+        report_handoff_failure(
+            &mut std::io::stderr(),
+            &format!("staged update rejected: {message}"),
+        );
+        return Ok(None);
+    }
+    claim_candidate(data_directory, &candidate)?;
+    Ok(Some((candidate.binary, candidate.frontend)))
 }
 
 /// Check that a staged gateway can be loaded and reach its argument parser
@@ -533,21 +791,150 @@ pub async fn validate_staged_binary(
     }
 }
 
-fn cleanup_update_work(data_directory: &Path, keep: Option<&Path>) {
+// Attempts are diagnostic records, never candidates for automatic launch.
+fn attempts(data_directory: &Path) -> Result<Vec<(PathBuf, UpdateMarker)>, String> {
+    read_attempts(data_directory, false)
+}
+
+fn read_attempts(
+    data_directory: &Path,
+    quarantine: bool,
+) -> Result<Vec<(PathBuf, UpdateMarker)>, String> {
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(updates_directory(data_directory)).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(".attempt-") && name.ends_with(".json"))
+            && let Some(marker) = read_marker_file(data_directory, &entry.path(), quarantine)?
+        {
+            records.push((entry.path(), marker));
+        }
+    }
+    Ok(records)
+}
+
+fn matching_attempt(
+    data_directory: &Path,
+    executable: &Path,
+    version: &str,
+) -> Result<Option<PathBuf>, String> {
+    let mut found = None;
+    for (path, marker) in attempts(data_directory)? {
+        if marker.version == version
+            && let Some(directory) = marker_stage_directory(data_directory, &marker)
+            && directory
+                .join("bin")
+                .join(binary_name())
+                .canonicalize()
+                .is_ok_and(|binary| binary == executable)
+        {
+            if found.is_some() {
+                return Err("ambiguous update attempt".into());
+            }
+            found = Some(path);
+        }
+    }
+    Ok(found)
+}
+
+fn running_attempt(data_directory: &Path) -> Result<Option<PathBuf>, String> {
+    let executable = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    matching_attempt(data_directory, &executable, CURRENT_VERSION)
+}
+
+/// Called only after startup has bound the listener and committed its state.
+pub fn confirm_startup(data_directory: &Path) {
+    if let Ok(_lock) = lock_updates(data_directory)
+        && let Ok(Some(path)) = running_attempt(data_directory)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// Move retired trees out of the publication namespace under the lock.
+// Recursive removal can take much longer and runs after unlocking.
+fn retire_directory(path: &Path) -> Option<PathBuf> {
+    let retired = path.with_file_name(format!(".stage-{}", uuid::Uuid::new_v4()));
+    std::fs::rename(path, &retired).ok().map(|_| retired)
+}
+
+// Only the exclusive gateway owner can reap attempts, at startup or after
+// exec/spawn failed. Keep one diagnostic without pinning its package.
+fn retire_failed_attempts(data_directory: &Path, lock: std::fs::File) {
+    let (Ok(mut records), Ok(current), Ok(executable)) = (
+        read_attempts(data_directory, true),
+        read_marker_file(data_directory, &marker_path(data_directory), true),
+        std::env::current_exe().and_then(std::fs::canonicalize),
+    ) else {
+        return;
+    };
+    let keep = current
+        .as_ref()
+        .and_then(|m| marker_stage_directory(data_directory, m));
+    let diagnostic = updates_directory(data_directory).join("last-failed.json");
+    let mut retired = Vec::new();
+    records.sort_by(|a, b| a.1.staged_at.cmp(&b.1.staged_at));
+    for (path, marker) in records {
+        let Some(directory) = marker_stage_directory(data_directory, &marker) else {
+            continue;
+        };
+        if keep.as_ref() == Some(&directory) {
+            continue;
+        }
+        match directory.canonicalize() {
+            Ok(real) if executable.starts_with(&real) => continue,
+            Ok(_) => {
+                let Some(retired_path) = retire_directory(&directory) else {
+                    continue;
+                };
+                retired.push(retired_path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
+        }
+        let _ = replace_file(&path, &diagnostic);
+    }
+    drop(lock);
+    for path in retired {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn cleanup_update_work(data_directory: &Path, keep: Option<&Path>, lock: std::fs::File) {
     let updates = updates_directory(data_directory);
     let Ok(entries) = std::fs::read_dir(&updates) else {
         return;
     };
+    let Ok(records) = attempts(data_directory) else {
+        return;
+    };
+    let protected: std::collections::HashSet<_> = records
+        .iter()
+        .filter_map(|(_, marker)| marker_stage_directory(data_directory, marker))
+        .collect();
+    let mut retired = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if keep.is_some_and(|keep| keep == path) {
+        if keep.is_some_and(|keep| keep == path) || protected.contains(&path) {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if name.starts_with(".download-") || name.starts_with(".stage-") {
-            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path));
+        // Other processes download and extract outside the publication lock.
+        if (name.starts_with(".download-") || name.starts_with(".stage-"))
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= 24 * 60 * 60)
+        {
+            retired.push(path);
             continue;
         }
         if name.starts_with(".current-") && name.ends_with(".json") {
@@ -563,22 +950,43 @@ fn cleanup_update_work(data_directory: &Path, keep: Option<&Path>) {
         if entry.file_type().is_ok_and(|kind| kind.is_dir())
             && semver::Version::parse(staged_version)
                 .is_ok_and(|version| version < current_version())
+            && let Some(path) = retire_directory(&path)
         {
-            let _ = std::fs::remove_dir_all(path);
+            retired.push(path);
         }
+    }
+    drop(lock);
+    for path in retired {
+        let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path));
     }
 }
 
-/// Remove a staged update that cannot be loaded, leaving the current gateway
-/// available for another update attempt.
-pub fn discard_staged_update(data_directory: &Path) {
-    let Some(marker) = read_marker(data_directory) else {
+fn discard_if_current(data_directory: &Path, expected: &UpdateMarker) {
+    let Ok(lock) = lock_updates(data_directory) else {
         return;
     };
-    let directory = marker_stage_directory(data_directory, &marker);
-    let _ = std::fs::remove_file(marker_path(data_directory));
-    if let Some(directory) = directory {
-        let _ = std::fs::remove_dir_all(directory);
+    if read_marker(data_directory).as_ref() != Some(expected) {
+        return;
+    }
+    if std::fs::remove_file(marker_path(data_directory)).is_ok()
+        && let Some(directory) = marker_stage_directory(data_directory, expected)
+        && semver::Version::parse(&expected.version)
+            .is_ok_and(|version| version > current_version())
+        && let Ok(records) = attempts(data_directory)
+        && !records.iter().any(|(_, marker)| {
+            marker_stage_directory(data_directory, marker).as_ref() == Some(&directory)
+        })
+        && let Some(retired) = retire_directory(&directory)
+    {
+        drop(lock);
+        let _ = std::fs::remove_dir_all(retired);
+    }
+}
+
+/// Discard the observed staging only while it is still current.
+pub fn discard_staged_update(data_directory: &Path) {
+    if let Some(marker) = read_marker(data_directory) {
+        discard_if_current(data_directory, &marker);
     }
 }
 
@@ -591,6 +999,38 @@ pub fn restart_process(
     frontend_directory: &Path,
     data_directory: &Path,
 ) -> Result<(), String> {
+    restart(binary, frontend_directory, data_directory, None)
+}
+
+/// Called after a successful claim, with the gateway lock still held.
+pub fn restart_update(
+    binary: &Path,
+    frontend_directory: &Path,
+    data_directory: &Path,
+    gateway: &std::fs::File,
+) -> Result<(), String> {
+    let result = restart(binary, frontend_directory, data_directory, Some(gateway));
+    // A successful handoff never returns.
+    if let Ok(lock) = lock_updates(data_directory) {
+        let _ = lock.set_len(0);
+        retire_failed_attempts(data_directory, lock);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn reserve_successor(mut lock: std::fs::File, pid: u32) -> Result<(), String> {
+    use std::io::Write;
+    lock.write_all(&pid.to_le_bytes())
+        .map_err(|e| format!("cannot record update successor: {e}"))
+}
+
+fn restart(
+    binary: &Path,
+    frontend_directory: &Path,
+    data_directory: &Path,
+    gateway: Option<&std::fs::File>,
+) -> Result<(), String> {
     let mut command = std::process::Command::new(binary);
     command
         .args(std::env::args_os().skip(1))
@@ -598,18 +1038,44 @@ pub fn restart_process(
         .env("SEPIA_FRONTEND_DIR", frontend_directory);
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        command.env_remove(GATEWAY_LOCK_FD_ENV);
+        // Only the exec copy is inheritable. If exec fails, dropping the
+        // copy leaves the serving gateway's original descriptor unchanged.
+        let successor = gateway
+            .map(std::fs::File::try_clone)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if let Some(lock) = &successor {
+            let fd = lock.as_raw_fd();
+            command.env(GATEWAY_LOCK_FD_ENV, fd.to_string());
+            // SAFETY: fd belongs to successor, which lives through exec.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+                return Err(format!(
+                    "cannot transfer gateway lock: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
         let error = command.exec();
         Err(format!("exec {}: {error}", binary.display()))
     }
     #[cfg(windows)]
     {
+        let handoff = gateway.map(|_| lock_updates(data_directory)).transpose()?;
         // The child binds the same listen address, so it must wait for this
         // process to exit and release the port before it starts listening.
         command.env(HANDOFF_PARENT_PID_ENV, std::process::id().to_string());
-        command
+        let mut child = command
             .spawn()
             .map_err(|error| format!("spawn {}: {error}", binary.display()))?;
+        if let Some(lock) = handoff
+            && let Err(error) = reserve_successor(lock, child.id())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         std::process::exit(0);
     }
 }
@@ -661,57 +1127,72 @@ pub fn schedule_restart(
     updates: UpdateJobs,
     maintenance: crate::maintenance::Maintenance,
 ) {
+    let candidate = select_candidate(&data_directory);
+    schedule_candidate(
+        data_directory,
+        tunnels,
+        proxies,
+        operation,
+        updates,
+        maintenance,
+        candidate,
+    );
+}
+
+fn schedule_candidate(
+    data_directory: PathBuf,
+    tunnels: crate::tunnel::TunnelSupervisor,
+    proxies: crate::proxy::ProxyRuntime,
+    operation: crate::maintenance::OperationGuard,
+    updates: UpdateJobs,
+    maintenance: crate::maintenance::Maintenance,
+    candidate: Result<Option<StagedCandidate>, String>,
+) {
     tokio::spawn(async move {
         let _operation = operation;
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        let freeze = match maintenance.enter(std::time::Duration::from_secs(60)).await {
-            Ok(freeze) => freeze,
-            Err(message) => {
-                // A busy gateway keeps the downloaded and verified update: the
-                // operator retries the restart once traffic subsides instead
-                // of downloading everything again.
-                let report = format!(
-                    "self-update restart cancelled: {message}; the staged update was kept, apply it again later"
-                );
-                report_handoff_failure(&mut std::io::stderr(), &report);
-                updates.fail(report.clone());
-                tunnels.resume_after_handoff(Some(report)).await;
-                return;
-            }
-        };
-        if let Some((binary, frontend)) = handoff_target(&data_directory) {
-            let expected = read_marker(&data_directory)
-                .map(|marker| marker.version)
-                .unwrap_or_default();
-            if let Err(message) =
-                validate_staged_binary(&binary, &frontend, &data_directory, &expected).await
-            {
-                let report = format!("self-update handoff rejected: {message}");
-                report_handoff_failure(&mut std::io::stderr(), &report);
-                discard_staged_update(&data_directory);
-                // The gateway stays up: the console must stop waiting for a
-                // restart and show why.
-                updates.fail(report.clone());
-                tunnels.resume_after_handoff(Some(report)).await;
-                return;
-            }
-            // Pause the sidecar recoverably: exec/exit runs no destructors, so
-            // the child must be gone before the handoff, but a failed launch
-            // must not leave the live gateway's tunnel permanently stopped.
+        let mut freeze = None;
+        let launch = async {
+            let candidate = candidate
+                .map_err(|message| format!("self-update restart cancelled: {message}"))?
+                .ok_or("self-update restart cancelled: staged update is no longer available")?;
+            freeze = Some(
+                maintenance
+                    .enter(std::time::Duration::from_secs(60))
+                    .await
+                    .map_err(|message| {
+                        format!(
+                            "self-update restart cancelled: {message}; the staged update was kept, apply it again later"
+                        )
+                    })?,
+            );
+            validate_candidate(&data_directory, &candidate)
+                .await
+                .map_err(|message| format!("self-update handoff rejected: {message}"))?;
+            let gateway = updates
+                .gateway_lock
+                .as_deref()
+                .ok_or("self-update requires the gateway lock")?;
+            claim_candidate(&data_directory, &candidate)
+                .map_err(|message| format!("self-update handoff rejected: {message}"))?;
+            // Only the owner of the consumed marker may pause the sidecar.
+
             tunnels.pause_for_handoff().await;
             proxies.set_ready(std::collections::HashSet::new());
-            if let Err(message) = restart_process(&binary, &frontend, &data_directory) {
-                let report = format!("self-update handoff failed: {message}");
-                report_handoff_failure(&mut std::io::stderr(), &report);
-                discard_staged_update(&data_directory);
-                updates.fail(report.clone());
-                tunnels.resume_after_handoff(Some(report)).await;
-            }
-        } else {
-            let report = "self-update restart cancelled: staged update is no longer available";
-            updates.fail(report);
-            tunnels.resume_after_handoff(Some(report.into())).await;
+            restart_update(
+                &candidate.binary,
+                &candidate.frontend,
+                &data_directory,
+                gateway,
+            )
+            .map_err(|message| format!("self-update handoff failed: {message}"))
+        }
+        .await;
+        if let Err(report) = launch {
+            report_handoff_failure(&mut std::io::stderr(), &report);
+            updates.fail(report.clone());
+            tunnels.resume_after_handoff(Some(report)).await;
         }
         drop(freeze);
     });
@@ -922,6 +1403,36 @@ pub async fn download_archive_for_tunnel(
         .0
         .map_err(|failure| failure.message)
 }
+// Only the final publication is under the file lock. Extraction and the
+// version probe can be slow and must never hold it.
+fn publish_stage(
+    data_directory: &Path,
+    version: &str,
+    staging: &Path,
+) -> Result<StagedCandidate, String> {
+    let _lock = lock_updates(data_directory)?;
+    // Keep the legacy version directory intact for installed older launchers.
+    let final_name = if version_directory(data_directory, version)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        format!("{version}-{}", uuid::Uuid::new_v4().simple())
+    } else {
+        version.to_owned()
+    };
+    let destination = updates_directory(data_directory).join(&final_name);
+    std::fs::rename(staging, &destination).map_err(|e| format!("staging directory: {e}"))?;
+    let marker = match write_marker_record(data_directory, version, Some(&final_name)) {
+        Ok(marker) => marker,
+        Err(message) => {
+            drop(_lock);
+            let _ = std::fs::remove_dir_all(destination);
+            return Err(message);
+        }
+    };
+    StagedCandidate::new(data_directory, marker)
+}
+
 /// Download, verify and extract the release for this platform into a fresh
 /// temporary directory, validate the complete bundle, then atomically publish
 /// an immutable version directory reference in the update marker. `job`
@@ -932,6 +1443,16 @@ pub async fn stage_release(
     release: &Release,
     job: &UpdateJobs,
 ) -> (Result<(), String>, Option<bool>) {
+    let (staged, health) = stage_candidate(client, data_directory, release, job).await;
+    (staged.map(drop), health)
+}
+
+async fn stage_candidate(
+    client: &reqwest::Client,
+    data_directory: &Path,
+    release: &Release,
+    job: &UpdateJobs,
+) -> (Result<StagedCandidate, String>, Option<bool>) {
     let mut proxy_health: Option<bool> = None;
     let stage = async {
         let (archive_url, checksum_url, package_prefix) = release_asset_urls(release)?;
@@ -1028,40 +1549,11 @@ pub async fn stage_release(
                 let _ = tokio::fs::remove_dir_all(&staging).await;
                 return Err(message);
             }
-            let previous = read_marker(data_directory);
-            // Older installed launchers resolve the version directory directly.
-            let legacy = version_directory(data_directory, &version);
-            let final_name = if legacy.exists() {
-                format!("{version}-{}", uuid::Uuid::new_v4().simple())
-            } else {
-                version.clone()
-            };
-            let destination = updates.join(&final_name);
-            if let Err(error) = tokio::fs::rename(&staging, &destination).await {
+            let published = publish_stage(data_directory, &version, &staging);
+            if published.is_err() {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
-                return Err(format!("staging directory: {error}"));
             }
-            if let Err(message) = write_marker_record(data_directory, &version, Some(&final_name)) {
-                let _ = tokio::fs::remove_dir_all(&destination).await;
-                return Err(message);
-            }
-            // The marker now points at the complete new directory. Drop only
-            // the superseded same-version staging; other versions are cleaned
-            // by handoff_target once the installation passes them.
-            if let Some(previous) = previous
-                && previous.version == version
-                && let Some(previous_directory) = marker_stage_directory(data_directory, &previous)
-                && previous_directory != destination
-                && previous_directory != legacy
-            {
-                let active = previous_directory
-                    == version_directory(data_directory, &current_version().to_string());
-                if !active {
-                    let _ = tokio::fs::remove_dir_all(previous_directory).await;
-                }
-            }
-            cleanup_update_work(data_directory, Some(&destination));
-            Ok(())
+            published
         }
         .await;
         let _ = tokio::fs::remove_file(&temporary).await;
@@ -1195,7 +1687,7 @@ async fn install_update(
     release: Release,
     operation: crate::maintenance::OperationGuard,
 ) {
-    let (staged, stage_health) = stage_release(
+    let (staged, stage_health) = stage_candidate(
         &client.client,
         &state.data_directory,
         &release,
@@ -1209,15 +1701,16 @@ async fn install_update(
             .await;
     }
     match staged {
-        Ok(()) => {
+        Ok(candidate) => {
             state.self_update.set_phase(UpdatePhase::Restarting);
-            schedule_restart(
+            schedule_candidate(
                 state.data_directory.clone(),
                 state.tunnels.clone(),
                 state.proxies.clone(),
                 operation,
                 state.self_update.clone(),
                 state.maintenance().clone(),
+                Ok(Some(candidate)),
             );
         }
         Err(message) => state.self_update.fail(message),
@@ -1275,6 +1768,177 @@ mod tests {
         );
         assert!(safe_relative_path(Path::new("/etc/passwd"), prefix).is_err());
         assert!(safe_relative_path(Path::new("other-package/bin/sepia-gateway"), prefix).is_err());
+    }
+
+    fn publish_fixture(data: &Path) -> StagedCandidate {
+        let stage = updates_directory(data).join(".stage-fixture");
+        std::fs::create_dir_all(stage.join("bin")).unwrap();
+        std::fs::create_dir_all(stage.join("frontend/dist")).unwrap();
+        std::fs::write(stage.join("bin").join(binary_name()), b"fixture").unwrap();
+        std::fs::write(stage.join("frontend/dist/index.html"), b"fixture").unwrap();
+        publish_stage(data, "9.8.7", &stage).unwrap()
+    }
+
+    #[test]
+    fn only_one_launcher_can_consume_a_marker() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let candidate = publish_fixture(data);
+        let barrier = std::sync::Barrier::new(2);
+        let claim = || {
+            barrier.wait();
+            claim_candidate(data, &candidate).is_ok()
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(claim);
+            assert_ne!(claim(), other.join().unwrap());
+        });
+        assert!(handoff_target(data).is_none());
+        assert_eq!(attempts(data).unwrap().len(), 1);
+        confirm_startup(data);
+        assert_eq!(attempts(data).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cleanup_requires_exclusive_startup_and_preserves_the_next_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let owner = lock_gateway(data).unwrap();
+        let first = publish_fixture(data);
+        claim_candidate(data, &first).unwrap();
+        let second = publish_fixture(data);
+        claim_candidate(data, &second).unwrap();
+        let pending = publish_fixture(data);
+        assert!(lock_gateway(data).is_err());
+        assert!(first.complete() && second.complete());
+        drop(owner);
+
+        let _owner = lock_gateway(data).unwrap();
+        assert!(!first.binary.exists() && !second.binary.exists());
+        assert!(attempts(data).unwrap().is_empty());
+        assert!(updates_directory(data).join("last-failed.json").is_file());
+        assert_eq!(read_marker(data).as_ref(), Some(&pending.marker));
+        assert!(pending.complete());
+    }
+
+    #[tokio::test]
+    async fn only_the_gateway_owner_quarantines_invalid_markers_and_continues() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let updates = updates_directory(data);
+        for invalid in [
+            "{",
+            r#"{"version":"bad","staged_at":"now"}"#,
+            r#"{"version":"9.8.7","directory":"../outside","staged_at":"now"}"#,
+        ] {
+            let owner = lock_gateway(data).unwrap();
+            std::fs::write(marker_path(data), invalid).unwrap();
+            assert!(lock_gateway(data).is_err());
+            assert_eq!(std::fs::read_to_string(marker_path(data)).unwrap(), invalid);
+            drop(owner);
+
+            let _owner = lock_gateway(data).unwrap();
+            assert!(startup_handoff(data).await.unwrap().is_none());
+            assert!(!marker_path(data).exists());
+            assert_eq!(
+                std::fs::read_to_string(updates.join("last-invalid.json")).unwrap(),
+                invalid
+            );
+        }
+        let candidate = publish_fixture(data);
+        std::fs::write(updates.join(".attempt-corrupt.json"), "{").unwrap();
+        let _owner = lock_gateway(data).unwrap();
+        assert!(attempts(data).unwrap().is_empty());
+        assert_eq!(select_candidate(data).unwrap(), Some(candidate));
+    }
+
+    #[test]
+    fn failed_exec_reclaims_the_package_before_a_same_version_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let owner = lock_gateway(data).unwrap();
+        let candidate = publish_fixture(data);
+        claim_candidate(data, &candidate).unwrap();
+        std::fs::remove_file(&candidate.binary).unwrap();
+        assert!(restart_update(&candidate.binary, &candidate.frontend, data, &owner).is_err());
+        assert!(lock_gateway(data).is_err());
+        assert!(attempts(data).unwrap().is_empty());
+        assert!(!candidate.frontend.exists());
+        assert_eq!(publish_fixture(data).binary, candidate.binary);
+    }
+
+    #[test]
+    fn a_superseded_candidate_cannot_claim_or_discard_the_new_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let first = publish_fixture(data);
+        let second = publish_fixture(data);
+        assert_ne!(first.binary, second.binary);
+        assert!(claim_candidate(data, &first).is_err());
+        discard_if_current(data, &first.marker);
+        assert_eq!(read_marker(data).as_ref(), Some(&second.marker));
+        let lock = lock_updates(data).unwrap();
+        std::thread::scope(|scope| {
+            let claim = scope.spawn(|| claim_candidate(data, &second));
+            assert!(attempts(data).unwrap().is_empty());
+            drop(lock);
+            claim.join().unwrap().unwrap();
+        });
+        let third = publish_fixture(data);
+        assert!(second.binary.is_file());
+        let executable = second.binary.canonicalize().unwrap();
+        let matched = matching_attempt(data, &executable, &second.marker.version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempts(data).unwrap()[0].0, matched);
+        assert!(
+            matching_attempt(data, &executable, CURRENT_VERSION)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(read_marker(data).as_ref(), Some(&third.marker));
+        claim_candidate(data, &third).unwrap();
+        assert_eq!(attempts(data).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_does_not_repeat_a_handoff_after_an_early_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let candidate = publish_fixture(data);
+        std::fs::write(
+            &candidate.binary,
+            br#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo 9.8.7
+    exit 0
+fi
+echo launched >> launches
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&candidate.binary, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        for _ in 0..3 {
+            let _gateway = lock_gateway(data).unwrap();
+            if let Some((binary, _)) = startup_handoff(data).await.unwrap() {
+                assert!(!marker_path(data).exists());
+                let exit = tokio::process::Command::new(binary)
+                    .current_dir(data)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(!exit.success());
+            }
+        }
+        assert_eq!(std::fs::read(data.join("launches")).unwrap(), b"launched\n");
+        assert!(attempts(data).unwrap().is_empty());
+        assert!(!candidate.binary.exists());
+        assert!(updates_directory(data).join("last-failed.json").is_file());
     }
 
     #[test]

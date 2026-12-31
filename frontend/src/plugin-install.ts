@@ -5,6 +5,17 @@ export type InstallJob = {
   startedAt: string
   phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
   error: string
+  version?: string
+  fromVersion?: string
+  committed?: boolean
+  failedPhase?: string
+}
+
+/** Older gateways did not distinguish storage failures from reload failures. */
+export function installFailureKind(job: InstallJob) {
+  if (job.committed === true && job.failedPhase === 'reloading') return 'reload'
+  if (job.committed === false) return job.fromVersion ? 'unchanged' : 'fresh'
+  return 'unknown'
 }
 
 const MAX_EMPTY_POLLS = 3

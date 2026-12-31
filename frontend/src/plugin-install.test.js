@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { nextInstallPoll } from './plugin-install.ts'
+import { installFailureKind, nextInstallPoll } from './plugin-install.ts'
 
 const job = { startedAt: '2026-01-01T00:00:00Z', phase: 'validating', error: '' }
 
@@ -22,4 +22,12 @@ test('a matching install after empty polls resets the count and keeps its result
     const next = { ...job, phase, error: phase === 'failed' ? 'migration failed' : '' }
     assert.deepEqual(nextInstallPoll(job, next, 2), { job: next, emptyPolls: 0 })
   }
+})
+
+test('only a confirmed pre-commit failure of a replacement keeps the previous version', () => {
+  const failed = { ...job, phase: 'failed', fromVersion: '1.0.0' }
+  assert.equal(installFailureKind({ ...failed, committed: true, failedPhase: 'reloading' }), 'reload')
+  assert.equal(installFailureKind({ ...failed, committed: false }), 'unchanged')
+  assert.equal(installFailureKind({ ...failed, committed: false, fromVersion: '' }), 'fresh')
+  assert.equal(installFailureKind(failed), 'unknown')
 })

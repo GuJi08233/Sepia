@@ -500,6 +500,54 @@ async fn one_install_per_plugin_runs_at_a_time_and_keeps_its_own_job() {
 }
 
 #[tokio::test]
+async fn failed_runtime_reload_reports_the_commit_and_notifies_observers() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reload.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let pool =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+    // Make the committed row unreadable to plugin_records during reload.
+    sqlx::query("CREATE TRIGGER break_reload AFTER INSERT ON plugins BEGIN UPDATE plugins SET config = '{' WHERE id = NEW.id; END")
+        .execute(&pool).await.unwrap();
+    let version = store.config_version().await.unwrap();
+    let mut events = state.events.subscribe();
+    let package =
+        sepia_gateway::plugin::parse_package(&package_bytes(&manifest_json(), Some("ok"))).unwrap();
+    let job = sepia_gateway::plugin_install::start_install(
+        &state,
+        package,
+        sepia_gateway::plugin_install::InstalledReview::Absent,
+    )
+    .await
+    .unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = job.snapshot();
+            if matches!(snapshot.phase, "done" | "failed") {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot.phase, "failed");
+    assert_eq!(snapshot.committed, Some(true));
+    assert_eq!(snapshot.failed_phase, Some("reloading"));
+    assert!(snapshot.error.is_some());
+    assert_eq!(events.try_recv().unwrap(), vec!["plugins"]);
+    assert!(store.config_version().await.unwrap() > version);
+    let stored: String = sqlx::query_scalar("SELECT version FROM plugins WHERE id = 'echo'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, snapshot.version);
+}
+
+#[tokio::test]
 async fn plugin_preview_is_read_only_and_binds_the_package() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("review.db"))
@@ -748,7 +796,8 @@ async fn install_runs_as_a_job_with_phases() {
     let done = wait_for_install(&client, &base, &cookie, &job).await;
     assert_eq!(done["phase"], "done", "{done}");
     assert!(done["error"].is_null(), "{done}");
-    // The final version bump runs after the job reports done.
+    assert_eq!(done["committed"], true);
+    assert!(done["failed_phase"].is_null());
     maintenance
         .enter(std::time::Duration::from_secs(2))
         .await
@@ -827,6 +876,8 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     assert_eq!(failed.status, 202, "{failed:?}");
     assert_eq!(failed.job["phase"], "failed", "{failed:?}");
     assert_eq!(failed.job["from_version"], "2.0.0");
+    assert_eq!(failed.job["committed"], false);
+    assert_eq!(failed.job["failed_phase"], "migrating");
     assert!(
         failed.job["error"]
             .as_str()

@@ -31,10 +31,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MESSAGE_LIMIT: usize = 240;
 
-/// Application tables that a Sepia schema may contain. Derived from the
-/// migration series; `_sqlx_migrations`, `sepia_write_lock` and
-/// `keystore_metadata` are bookkeeping and checked separately.
-static KNOWN_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
+struct SchemaTables {
+    known: HashSet<String>,
+    // Derived tables are excluded from imports. Track their creating
+    // migration separately for each backend.
+    derived: Vec<(DatabaseKind, i64, String)>,
+}
+
+static SCHEMA_TABLES: LazyLock<SchemaTables> = LazyLock::new(|| {
     static CREATE_TABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r#"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)"#,
@@ -45,18 +49,23 @@ static KNOWN_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
         .iter()
         .map(|table| (*table).to_string())
         .collect();
-    for migrator in [
-        &crate::MIGRATIONS,
-        &crate::POSTGRES_MIGRATIONS,
-        &crate::MYSQL_MIGRATIONS,
+    let mut derived = Vec::new();
+    for kind in [
+        DatabaseKind::Sqlite,
+        DatabaseKind::Postgres,
+        DatabaseKind::MySql,
     ] {
-        for migration in migrator.migrations.iter() {
+        for migration in migrator(kind).migrations.iter() {
             for capture in CREATE_TABLE.captures_iter(migration.sql.as_ref()) {
-                known.insert(capture[1].to_ascii_lowercase());
+                let table = capture[1].to_ascii_lowercase();
+                if crate::database_migration::DERIVED_TABLES.contains(&table.as_str()) {
+                    derived.push((kind, migration.version, table.clone()));
+                }
+                known.insert(table);
             }
         }
     }
-    known
+    SchemaTables { known, derived }
 });
 const BOOKKEEPING_TABLES: &[&str] = &["_sqlx_migrations", "sepia_write_lock", "keystore_metadata"];
 
@@ -582,6 +591,7 @@ pub fn target_id(config: &DatabaseConfig, directory: &Path) -> Result<String, St
 struct Inspection {
     kind: DatabaseKind,
     target_id: String,
+    migrations: MigrationHistory,
     app_tables: usize,
     empty: bool,
     marker_table_exists: bool,
@@ -650,7 +660,7 @@ pub async fn verify_existing_keystore(
     }
     ensure_preflight_sqlite_target(directory, config)?;
     let inspection = inspect_target(config, directory).await?;
-    if !inspection.marker_table_exists {
+    if inspection.empty || !inspection.marker_table_exists {
         return Ok(false);
     }
     let Some((nonce, ciphertext)) = inspection.marker else {
@@ -701,7 +711,7 @@ pub async fn preflight(
             return Err("migration target database must be empty".into());
         }
     } else {
-        if inspection.app_tables > 0 && !inspection.marker_present {
+        if !inspection.empty && !inspection.marker_present {
             return Err(
                 "target database has an application schema but no Sepia keystore marker".into(),
             );
@@ -746,6 +756,7 @@ async fn inspect_target(config: &DatabaseConfig, directory: &Path) -> Result<Ins
             return Ok(Inspection {
                 kind: config.kind,
                 target_id,
+                migrations: MigrationHistory::default(),
                 app_tables: 0,
                 empty: true,
                 marker_table_exists: false,
@@ -798,6 +809,10 @@ async fn inspect_remote_with_gates(config: &DatabaseConfig) -> Result<Inspection
     let mut connection = bounded_connect(&config.url).await?;
     let result = tokio::time::timeout(INSPECT_TIMEOUT, async {
         let inspection = read_inspection(&mut connection, config.kind, target_id).await?;
+        inspection
+            .migrations
+            .check_quota_privileges(&mut connection, config.kind)
+            .await?;
         check_privileges(&mut connection, config.kind, inspection.app_tables).await?;
         acquire_temporary_lock(&mut connection, config.kind).await?;
         release_temporary_lock(&mut connection, config.kind).await?;
@@ -841,7 +856,7 @@ async fn read_inspection_bounded(
     let mut tables = fetch_tables(connection, kind).await?;
     tables.sort();
     tables.dedup();
-    let known = &*KNOWN_TABLES;
+    let known = &SCHEMA_TABLES.known;
     if let Some(unknown) = tables.iter().find(|table| !known.contains(table.as_str())) {
         let _ = unknown;
         return Err("target database contains a schema that Sepia did not create".into());
@@ -850,12 +865,17 @@ async fn read_inspection_bounded(
         .iter()
         .filter(|table| !BOOKKEEPING_TABLES.contains(&table.as_str()))
         .count();
-    if !tables.is_empty() && app_tables == 0 {
+    let migrations = migration_history(connection, kind, &tables).await?;
+    // Older launchers could create just this empty table before refusing
+    // an underprivileged MySQL account. No application schema exists yet.
+    let mut empty = tables.is_empty()
+        || (kind == DatabaseKind::MySql
+            && tables == ["_sqlx_migrations"]
+            && migrations.applied.is_empty());
+    if (!empty && app_tables == 0) || migrations.missing_derived_table(kind, &tables) {
         return Err("target database contains an incomplete Sepia schema".into());
     }
-    if tables.iter().any(|table| table == "_sqlx_migrations") {
-        check_migrations(connection, kind, app_tables).await?;
-    } else if app_tables > 0 {
+    if app_tables > 0 && migrations.applied.is_empty() {
         return Err("target database schema is not compatible with this Sepia version".into());
     }
 
@@ -882,6 +902,40 @@ async fn read_inspection_bounded(
     } else {
         None
     };
+    // The process can stop during or after either quota migration before
+    // the first marker. Require an exact history and an empty schema.
+    if kind == DatabaseKind::MySql
+        && marker.is_none()
+        && (migrations.interrupted_quota.is_some()
+            || QUOTA_MIGRATIONS
+                .iter()
+                .any(|&last| migrations.applied.iter().copied().eq(1..=last)))
+    {
+        // MySQL hides tables the account cannot access. The write lock is
+        // excluded from imports, but bootstrap needs its seeded row.
+        if !crate::database_migration::IMPORT_TABLE_ORDER
+            .iter()
+            .all(|&table| tables.iter().any(|name| name == table))
+            || !tables.iter().any(|table| table == "sepia_write_lock")
+            || sqlx::query("SELECT 1 FROM sepia_write_lock WHERE id = 1")
+                .fetch_optional(&mut *connection)
+                .await
+                .map_err(|_| "database write lock check failed")?
+                .is_none()
+        {
+            return Err("target database contains an incomplete Sepia schema".into());
+        }
+        let probes = tables
+            .iter()
+            .filter(|table| !BOOKKEEPING_TABLES.contains(&table.as_str()))
+            .map(|table| format!("SELECT 1 FROM `{table}`"))
+            .collect::<Vec<_>>();
+        empty = sqlx::query(&format!("{} LIMIT 1", probes.join(" UNION ALL ")))
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| "database application data check failed")?
+            .is_none();
+    }
     let initialized = if tables.iter().any(|table| table == "admins") {
         sqlx::query("SELECT 1 FROM admins LIMIT 1")
             .fetch_optional(&mut *connection)
@@ -894,7 +948,8 @@ async fn read_inspection_bounded(
     Ok(Inspection {
         kind,
         target_id,
-        empty: tables.is_empty(),
+        migrations,
+        empty,
         app_tables,
         marker_table_exists,
         marker_present: marker.is_some(),
@@ -903,7 +958,7 @@ async fn read_inspection_bounded(
     })
 }
 
-async fn fetch_tables(
+pub(crate) async fn fetch_tables(
     connection: &mut AnyConnection,
     kind: DatabaseKind,
 ) -> Result<Vec<String>, String> {
@@ -930,11 +985,21 @@ async fn fetch_tables(
         .collect()
 }
 
-async fn check_migrations(
+#[derive(Default)]
+pub(crate) struct MigrationHistory {
+    pub applied: Vec<i64>,
+    pub interrupted_quota: Option<i64>,
+}
+
+pub(crate) async fn migration_history(
     connection: &mut AnyConnection,
     kind: DatabaseKind,
-    app_tables: usize,
-) -> Result<(), String> {
+    tables: &[String],
+) -> Result<MigrationHistory, String> {
+    let mut history = MigrationHistory::default();
+    if !tables.iter().any(|table| table == "_sqlx_migrations") {
+        return Ok(history);
+    }
     let statement = match kind {
         DatabaseKind::Sqlite => {
             "SELECT version, CASE WHEN success THEN 1 ELSE 0 END AS success, hex(checksum) AS checksum FROM _sqlx_migrations ORDER BY version"
@@ -950,12 +1015,9 @@ async fn check_migrations(
         .fetch_all(&mut *connection)
         .await
         .map_err(|_| "database migration metadata query failed".to_string())?;
-    if rows.is_empty() && app_tables > 0 {
-        return Err("target database schema is not compatible with this Sepia version".into());
-    }
     let migrator = migrator(kind);
-    for row in &rows {
-        let row = crate::database::normalize_row(row.clone(), kind)
+    for row in rows {
+        let row = crate::database::normalize_row(row, kind)
             .map_err(|_| "database migration metadata is invalid".to_string())?;
         let version = row
             .try_get::<i64, _>("version")
@@ -971,14 +1033,26 @@ async fn check_migrations(
             .iter()
             .find(|migration| migration.version == version)
             .ok_or_else(|| "target database schema is newer than this Sepia version".to_string())?;
-        if success != 1 {
-            return Err("target database has a failed migration".into());
-        }
         if checksum.to_ascii_lowercase() != hex::encode(migration.checksum.as_ref()) {
             return Err("target database migrations do not match this Sepia version".into());
         }
+        // MySQL commits DDL statement by statement. Resume only a known
+        // quota migration immediately after its exact successful prefix.
+        if history.interrupted_quota.is_some() {
+            return Err("target database has a failed migration".into());
+        }
+        if success == 1 {
+            history.applied.push(version);
+        } else if kind == DatabaseKind::MySql
+            && QUOTA_MIGRATIONS.contains(&version)
+            && history.applied.iter().copied().eq(1..version)
+        {
+            history.interrupted_quota = Some(version);
+        } else {
+            return Err("target database has a failed migration".into());
+        }
     }
-    Ok(())
+    Ok(history)
 }
 
 fn migrator(kind: DatabaseKind) -> &'static sqlx::migrate::Migrator {
@@ -987,6 +1061,117 @@ fn migrator(kind: DatabaseKind) -> &'static sqlx::migrate::Migrator {
         DatabaseKind::Postgres => &crate::POSTGRES_MIGRATIONS,
         DatabaseKind::MySql => &crate::MYSQL_MIGRATIONS,
     }
+}
+
+// Both remote migration series install quota_usage triggers in 0020 and 0021.
+// Check before MySQL can commit any DDL or a failed migration record.
+pub(crate) const QUOTA_TRIGGER_MIGRATION: i64 = 20;
+pub(crate) const QUOTA_RESTORE_MIGRATION: i64 = 21;
+const QUOTA_MIGRATIONS: [i64; 2] = [QUOTA_TRIGGER_MIGRATION, QUOTA_RESTORE_MIGRATION];
+
+impl MigrationHistory {
+    fn missing_derived_table(&self, kind: DatabaseKind, tables: &[String]) -> bool {
+        // MySQL can stop in 0020 before the totals table is created.
+        SCHEMA_TABLES
+            .derived
+            .iter()
+            .any(|(backend, version, table)| {
+                *backend == kind && self.applied.contains(version) && !tables.contains(table)
+            })
+    }
+
+    pub(crate) async fn check_quota_privileges(
+        &self,
+        connection: &mut AnyConnection,
+        kind: DatabaseKind,
+    ) -> Result<(), String> {
+        if QUOTA_MIGRATIONS.iter().all(|v| self.applied.contains(v)) {
+            return Ok(());
+        }
+        let statement = match kind {
+            DatabaseKind::Sqlite => return Ok(()),
+            // The creator owns fresh tables. For an upgrade, a column grant
+            // on client_keys(id) is sufficient for the foreign key.
+            DatabaseKind::Postgres => {
+                "SELECT CASE WHEN to_regclass('quota_usage') IS NULL \
+                       OR has_table_privilege(current_user, to_regclass('quota_usage'), 'TRIGGER') THEN 1 ELSE 0 END AS trigger_ok, \
+                    CASE WHEN to_regclass('client_keys') IS NULL \
+                       OR has_column_privilege(current_user, to_regclass('client_keys'), 'id', 'REFERENCES') THEN 1 ELSE 0 END AS references_ok, \
+                    CASE WHEN has_language_privilege(current_user, 'plpgsql', 'USAGE') THEN 1 ELSE 0 END AS language_ok, \
+                    1 AS binlog_ok, 1 AS totals_ok"
+            }
+            DatabaseKind::MySql => {
+                // Grants on the old tables say nothing about access to the
+                // new one. Count each right once across the applicable scopes.
+                "SELECT COUNT(CASE WHEN PRIVILEGE_TYPE = 'TRIGGER' THEN 1 END) AS trigger_ok, \
+                        COUNT(CASE WHEN PRIVILEGE_TYPE = 'REFERENCES' THEN 1 END) AS references_ok, \
+                        1 AS language_ok, \
+                        CASE WHEN COUNT(DISTINCT CASE WHEN PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE') \
+                            THEN PRIVILEGE_TYPE END) = 4 THEN 1 ELSE 0 END AS totals_ok, \
+                        CASE WHEN @@GLOBAL.log_bin = 0 OR @@GLOBAL.log_bin_trust_function_creators = 1 \
+                            OR COUNT(CASE WHEN PRIVILEGE_TYPE = 'SUPER' THEN 1 END) > 0 THEN 1 ELSE 0 END AS binlog_ok \
+                 FROM (\
+                    SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES \
+                    UNION ALL SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES \
+                        WHERE TABLE_SCHEMA = DATABASE() \
+                    UNION ALL SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES \
+                        WHERE TABLE_SCHEMA = DATABASE() AND ((PRIVILEGE_TYPE = 'TRIGGER' AND TABLE_NAME = 'quota_usage') \
+                            OR (PRIVILEGE_TYPE = 'REFERENCES' AND TABLE_NAME = 'client_keys') \
+                            OR (TABLE_NAME = 'quota_token_totals' AND PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE'))) \
+                    UNION ALL SELECT GRANTEE, PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES \
+                        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'client_keys' AND COLUMN_NAME = 'id' AND PRIVILEGE_TYPE = 'REFERENCES'\
+                 ) AS quota_grants \
+                 WHERE GRANTEE = CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', 1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))"
+            }
+        };
+        let row = sqlx::query(statement)
+            .fetch_one(connection)
+            .await
+            .map_err(|_| "database quota privilege metadata could not be read")?;
+        let mut missing = Vec::new();
+        for (column, grant) in [
+            ("trigger_ok", "TRIGGER on quota_usage"),
+            ("references_ok", "REFERENCES on client_keys(id)"),
+            ("language_ok", "USAGE on language plpgsql"),
+            (
+                "totals_ok",
+                "SELECT, INSERT, UPDATE, DELETE on quota_token_totals",
+            ),
+            (
+                "binlog_ok",
+                "SUPER for trigger creation with binary logging",
+            ),
+        ] {
+            // Only 0020 creates a foreign key.
+            if column == "references_ok" && self.applied.contains(&QUOTA_TRIGGER_MIGRATION) {
+                continue;
+            }
+            if row.try_get::<i64, _>(column).unwrap_or(0) == 0 {
+                missing.push(grant);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "database account lacks required privileges: {}",
+                missing.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn mysql_requires_quota_totals_only_after_0020_succeeds() {
+    let rollups = ["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"].map(String::from);
+    let mut history = MigrationHistory {
+        applied: (1..20).collect(),
+        interrupted_quota: Some(20),
+    };
+    assert!(!history.missing_derived_table(DatabaseKind::MySql, &rollups));
+    assert!(history.missing_derived_table(DatabaseKind::MySql, &rollups[..2]));
+    history.applied.push(20);
+    history.interrupted_quota = Some(21);
+    assert!(history.missing_derived_table(DatabaseKind::MySql, &rollups));
 }
 
 async fn check_privileges(
